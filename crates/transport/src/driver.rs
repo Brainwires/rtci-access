@@ -50,10 +50,16 @@ use tokio::sync::mpsc::error::TryRecvError;
 
 use rtci::data_channel::{RTCDataChannelId, RTCDataChannelInit};
 use rtci::ice::mdns::MulticastDnsMode;
-use rtci::interceptor::{CongestionControlHandle, Registry};
+use rtci::interceptor::{
+    CongestionControlHandle, DelayEstimator, LossBasedEstimator, PacerBuilder, PacerQueueOverflow,
+    PerRtpSession, Registry, Slot,
+};
 use rtci::media::io::sample_builder::SampleBuilder;
 use rtci::media_stream::MediaStreamTrack;
-use rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors_with_handles;
+use rtci::peer_connection::configuration::interceptor_registry::{
+    DefaultInterceptorOptions, register_default_interceptors_with_handles,
+    register_default_interceptors_with_options,
+};
 use rtci::peer_connection::configuration::media_engine::{
     MIME_TYPE_AV1, MIME_TYPE_H264, MediaEngine,
 };
@@ -107,6 +113,13 @@ const H264_BASELINE_FMTP: &str =
 /// How long ending a session (or the transport) waits for the engine's TURN
 /// allocations to be released before its sockets close (RFC 8656 section 8).
 const RELEASE_LINGER: Duration = Duration::from_secs(1);
+/// Maximum time a video packet may sit in `rtci`'s outbound pacer before being
+/// discarded (down from libwebrtc's 2 s default so interactive remote desktop
+/// never builds a multi-second pacer backlog; `PacerPause` triggers at half
+/// this limit, 200 ms).
+const PACER_QUEUE_TIME_LIMIT: Duration = Duration::from_millis(400);
+/// Minimum interval between host recovery keyframes triggered by pacer discards.
+const PACER_DISCARD_KF_COOLDOWN: Duration = Duration::from_secs(2);
 
 /// Run the driver loop on this (the transport) thread until [`DriverCmd::Shutdown`]
 /// or until the command channel closes: a current-thread tokio runtime, the
@@ -117,6 +130,7 @@ pub(crate) fn run(
     event_tx: Sender<TransportEvent>,
     bitrate_bps: Arc<AtomicU32>,
     negotiated_high_profile: Arc<AtomicBool>,
+    pacer_paused: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -131,6 +145,7 @@ pub(crate) fn run(
             event_tx,
             bitrate_bps,
             negotiated_high_profile,
+            pacer_paused,
         )
         .await
     })
@@ -146,6 +161,7 @@ pub(crate) async fn run_on(
     event_tx: Sender<TransportEvent>,
     bitrate_bps: Arc<AtomicU32>,
     negotiated_high_profile: Arc<AtomicBool>,
+    pacer_paused: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let driver_config = driver_config(config.bind_addr)?;
     // An offer to apply on the freshly-built PC after a viewer-side rebuild
@@ -158,13 +174,22 @@ pub(crate) async fn run_on(
     loop {
         let now = runtime.now();
         negotiated_high_profile.store(false, Ordering::Relaxed);
+        pacer_paused.store(false, Ordering::Relaxed);
         let (pc, mut state) = match config.role {
-            TransportRole::Host => {
-                host_session(&config, &bitrate_bps, &negotiated_high_profile, now)?
-            }
-            TransportRole::Viewer => {
-                viewer_session(&config, &bitrate_bps, &negotiated_high_profile, now)?
-            }
+            TransportRole::Host => host_session(
+                &config,
+                &bitrate_bps,
+                &negotiated_high_profile,
+                &pacer_paused,
+                now,
+            )?,
+            TransportRole::Viewer => viewer_session(
+                &config,
+                &bitrate_bps,
+                &negotiated_high_profile,
+                &pacer_paused,
+                now,
+            )?,
         };
         let mut driver = PeerDriver::with_runtime(runtime.clone(), pc, driver_config.clone());
 
@@ -334,6 +359,7 @@ fn host_session(
     config: &TransportConfig,
     bitrate_bps: &Arc<AtomicU32>,
     negotiated_high_profile: &Arc<AtomicBool>,
+    pacer_paused: &Arc<AtomicBool>,
     now: Instant,
 ) -> anyhow::Result<(RTCPeerConnection, RoleState)> {
     // Media engine: register the configured send codec(s) in preference order
@@ -347,18 +373,45 @@ fn host_session(
     }
     let primary_codec = codecs[0].clone();
 
-    // Interceptor chain: rtci's default set — NACK, RTCP reports, the TWCC /
-    // RFC 8888 feedback headers, and per-transport GCC congestion control with
-    // its pacer and circuit breaker. The congestion-control handle is polled each
-    // pass for the latest target bitrate.
+    // Interceptor chain: default SDP/codec set (keeps Safari-compatible H.264
+    // offer without RED/ULPFEC `rrtr` mismatches) upgraded with Chrome's GCC
+    // estimators (Trendline delay + LossBasedBweV2 + one-decrease-per-RTT) so
+    // Wi-Fi/TURN jitter spikes don't collapse the target bitrate to 100 kbps,
+    // plus `recovery_probing = true` and a tight 400 ms `QueueOverflow::Drop`
+    // pacer bound so interactive latency stays pinned near live.
+    let max_bps = f64::from(config.video_bitrate_bps).max(300_000.0);
+    let start_bps = max_bps.min(1_500_000.0);
+    let mut options = DefaultInterceptorOptions::default();
+    options.congestion_start_bitrate = start_bps;
+    options.congestion_max_bitrate = max_bps;
+    options.gcc_delay_estimator = DelayEstimator::Trendline;
+    options.gcc_loss_based_estimator = LossBasedEstimator::LossBasedBweV2;
+    options.gcc_one_decrease_per_round_trip = true;
+    options.pacer_queue_overflow = PacerQueueOverflow::Drop;
+    options.recovery_probing = true;
     let (registry, handles) =
-        register_default_interceptors_with_handles(Registry::new(), &mut media_engine)
+        register_default_interceptors_with_options(Registry::new(), &mut media_engine, &options)
             .context("default interceptors")?;
+    let registry = registry.with_per_rtp_session_lazy(Slot::Pacer, true, move || {
+        PerRtpSession::lazy(move || {
+            PacerBuilder::new()
+                .with_target_bitrate(start_bps)
+                .with_immediate_release(true)
+                .with_queue_overflow(PacerQueueOverflow::Drop)
+                .with_queue_time_limit(Some(PACER_QUEUE_TIME_LIMIT))
+                .build()
+        })
+        .with_idle_until_called(true)
+    });
     let gcc = handles.congestion_control;
     // Cap GCC at the host's configured bitrate (the estimator's own ceiling is far
     // higher), exactly as the fork's `with_max_bitrate` did: GCC still backs off
     // toward its floor on congestion; this only bounds it to what we asked for.
     gcc.set_session_bitrate_limit(Some(f64::from(config.video_bitrate_bps)));
+    // Match the encoder's initial target to the pacer's start rate until GCC
+    // processes feedback and probes upward (prevents blasting 8 Mbps into a
+    // 1.5 Mbps initial pacer bucket on connect).
+    bitrate_bps.store(start_bps as u32, Ordering::Relaxed);
 
     let mut pc = RTCPeerConnectionBuilder::new()
         .with_configuration(
@@ -426,7 +479,8 @@ fn host_session(
             ssrc: video_ssrc,
             payload_type: primary_codec.payload_type,
             packetizer,
-            last_ts_micros: None,
+            base_ts_micros: None,
+            last_rtp_offset: 0,
         }),
         sample_builder: None,
         remote_video_ssrc: None,
@@ -438,6 +492,8 @@ fn host_session(
         default_bitrate_bps: config.video_bitrate_bps,
         max_bitrate_bps: config.video_bitrate_bps,
         negotiated_high_profile: negotiated_high_profile.clone(),
+        pacer_paused: pacer_paused.clone(),
+        last_pacer_discard_kf: None,
         is_host: true,
         negotiated_once: false,
         rebuild: false,
@@ -451,6 +507,7 @@ fn viewer_session(
     config: &TransportConfig,
     bitrate_bps: &Arc<AtomicU32>,
     negotiated_high_profile: &Arc<AtomicBool>,
+    pacer_paused: &Arc<AtomicBool>,
     now: Instant,
 ) -> anyhow::Result<(RTCPeerConnection, RoleState)> {
     // The viewer receives H.264 (its SampleBuilder uses the H.264 depacketizer;
@@ -526,6 +583,8 @@ fn viewer_session(
         default_bitrate_bps: config.video_bitrate_bps,
         max_bitrate_bps: config.video_bitrate_bps,
         negotiated_high_profile: negotiated_high_profile.clone(),
+        pacer_paused: pacer_paused.clone(),
+        last_pacer_discard_kf: None,
         is_host: false,
         negotiated_once: false,
         rebuild: false,
@@ -536,10 +595,13 @@ fn viewer_session(
 
 /// Engine settings this transport sets on both roles.
 ///
-/// - mDNS off: we don't resolve a browser's `.local` host candidates or publish
-///   our own. With mDNS on, the driver would bind the host's port-5353 multicast
-///   sockets, which on macOS needs the Local Network permission a daemon host
-///   does not have; a LAN viewer still reaches us over its other candidates.
+/// - mDNS query-only: resolve a browser viewer's obfuscated `<uuid>.local` host
+///   candidates to their real LAN IPs so same-Wi-Fi sessions connect directly
+///   over LAN (~2–5 ms RTT, full Wi-Fi bandwidth) instead of hairpinning through
+///   TURN. Local host candidates still advertise plain IPs, and `rtci-stream-driver`
+///   only opens port-5353 sockets lazily when a `.local` candidate arrives — if
+///   the OS denies multicast access, the driver marks mDNS unavailable and falls
+///   back to STUN/TURN cleanly without failing the session.
 /// - ICE "failed" without end-of-candidates: since rtci 0.3.0 a transport whose
 ///   checks failed (or whose consent expired) is "disconnected", never "failed",
 ///   until both sides have signalled end-of-candidates (W3C webrtc-pc 5.6.4).
@@ -573,7 +635,7 @@ fn viewer_session(
 /// the configured servers through the driver's sockets.
 fn app_engine_policy(builder: SettingEngineBuilder) -> SettingEngineBuilder {
     builder
-        .mdns(|m| m.with_mode(MulticastDnsMode::Disabled))
+        .mdns(|m| m.with_mode(MulticastDnsMode::QueryOnly))
         .ice(|ice| ice.with_failed_without_end_of_candidates(true))
         .congestion(|c| c.with_data_channel_congestion_coupling(false))
         .sdp(|s| s.with_bundle_only_sections_in_browser_form(true))
@@ -609,8 +671,12 @@ struct VideoSend {
     /// remote answer is applied, e.g. 102 for High Profile or 103 for Baseline).
     payload_type: u8,
     packetizer: Box<dyn Packetizer>,
-    /// Timestamp of the previous access unit, for computing the 90 kHz delta.
-    last_ts_micros: Option<u64>,
+    /// Capture timestamp (µs) of the first access unit sent on this stream,
+    /// anchored so the 90 kHz RTP clock advances with zero cumulative rounding
+    /// drift across variable frame rates and static-screen idle pauses.
+    base_ts_micros: Option<u64>,
+    /// Last 90 kHz RTP timestamp offset applied relative to `base_ts_micros`.
+    last_rtp_offset: u64,
 }
 
 /// Per-role state threaded through the generic event loop.
@@ -650,6 +716,11 @@ struct RoleState {
     max_bitrate_bps: u32,
     /// Shared cell recording whether H.264 High Profile was negotiated.
     negotiated_high_profile: Arc<AtomicBool>,
+    /// Shared cell recording whether `rtci`'s pacer has paused the video source
+    /// (`RTCRtpSender::target_bitrates` returned `0.0`).
+    pacer_paused: Arc<AtomicBool>,
+    /// Last time a pacer discard triggered a recovery keyframe (rate-limited).
+    last_pacer_discard_kf: Option<Instant>,
 
     // --- reconnect bookkeeping --------------------------------------------
     /// True on the host (offerer). The host rebuilds the session on connection
@@ -771,10 +842,10 @@ async fn event_loop(
         // 4. Drain any inbound media / data surfaced during flush.
         drain_reads(driver.pc_mut(), event_tx, state);
 
-        // 4. Publish the latest GCC estimate (host only). Like the fork's GccHandle,
-        //    hold off until feedback has been processed (the estimator's loss figure
-        //    exists only then), so the encoder keeps its configured start rate rather
-        //    than dropping to the estimator's initial guess.
+        // 4. Publish the latest GCC estimate and pacer pause state (host only).
+        //    Hold off on updating the GCC rate until feedback has been processed
+        //    (the estimator's loss figure exists only then), so the encoder keeps
+        //    its start rate rather than jumping before feedback arrives.
         if let Some(gcc) = &state.gcc
             && gcc.stats().packet_loss.is_some()
         {
@@ -784,6 +855,16 @@ async fn event_loop(
             let prev = state.bitrate_bps.swap(bps, Ordering::Relaxed);
             if prev != bps {
                 tracing::debug!("transport: GCC target bitrate -> {bps} bps");
+            }
+        }
+        if let Some(video) = &state.video
+            && let Some(sender) = driver.pc_mut().rtp_sender(video.sender_id)
+        {
+            let targets = sender.target_bitrates();
+            let paused = !targets.is_empty() && targets.iter().all(|(_, bps)| *bps <= 0.0);
+            let was_paused = state.pacer_paused.swap(paused, Ordering::Relaxed);
+            if paused != was_paused {
+                tracing::info!(paused, "transport: pacer backpressure state changed");
             }
         }
 
@@ -919,6 +1000,31 @@ fn handle_command(
     CommandOutcome::Continue
 }
 
+/// Compute the monotonic 90 kHz RTP timestamp advance for `ts_micros` relative
+/// to the first access unit on this stream, without cumulative integer rounding
+/// drift.
+fn advance_rtp_samples(
+    base_ts_micros: &mut Option<u64>,
+    last_rtp_offset: &mut u64,
+    ts_micros: u64,
+) -> u32 {
+    let offset = match *base_ts_micros {
+        Some(base) => {
+            let elapsed = ts_micros.saturating_sub(base);
+            ((u128::from(elapsed) * u128::from(VIDEO_CLOCK_RATE)) / 1_000_000) as u64
+        }
+        None => {
+            *base_ts_micros = Some(ts_micros);
+            0
+        }
+    };
+    let delta = offset.saturating_sub(*last_rtp_offset);
+    if delta > 0 {
+        *last_rtp_offset = offset;
+    }
+    delta.min(u64::from(u32::MAX)) as u32
+}
+
 /// Packetize and send one Annex-B access unit on the video track (host).
 fn send_video(
     pc: &mut RTCPeerConnection,
@@ -931,18 +1037,22 @@ fn send_video(
         return;
     };
 
-    // Advance the RTP timestamp by the real inter-frame gap at 90 kHz. The first
-    // frame contributes no advance (the packetizer applies `samples` *after*
-    // stamping this frame's packets).
-    let samples = match video.last_ts_micros {
-        Some(prev) if ts_micros > prev => {
-            ((u128::from(ts_micros - prev) * u128::from(VIDEO_CLOCK_RATE)) / 1_000_000) as u32
-        }
-        _ => 0,
-    };
-    video.last_ts_micros = Some(ts_micros);
+    // `Packetizer::packetize(now, payload, samples)` stamps the CURRENT frame
+    // with its existing timestamp and adds `samples` *afterwards* (for the next
+    // frame). Passing the elapsed gap there shifted every static-screen pause
+    // onto the *following* frame — causing a multi-second synthetic jitter spike
+    // on the browser decoder every time motion resumed. Advance BEFORE
+    // packetizing via `skip_samples`, then pass `0` to `packetize`.
+    let samples = advance_rtp_samples(
+        &mut video.base_ts_micros,
+        &mut video.last_rtp_offset,
+        ts_micros,
+    );
+    if samples > 0 {
+        video.packetizer.skip_samples(samples);
+    }
 
-    let packets = match video.packetizer.packetize(now, annexb, samples) {
+    let packets = match video.packetizer.packetize(now, annexb, 0) {
         Ok(p) => p,
         Err(e) => {
             tracing::debug!("transport: packetize failed: {e}");
@@ -1206,19 +1316,41 @@ fn drain_events(
                 target_bitrate,
                 ..
             } => {
-                if state.is_host && target_bitrate.is_finite() && target_bitrate > 0.0 {
-                    let bps = (target_bitrate.min(f64::from(u32::MAX)) as u32)
-                        .min(state.max_bitrate_bps)
-                        .max(200_000);
-                    state.bitrate_bps.store(bps, Ordering::Relaxed);
+                if state.is_host {
+                    if target_bitrate.is_finite() && target_bitrate > 0.0 {
+                        let bps = (target_bitrate.min(f64::from(u32::MAX)) as u32)
+                            .min(state.max_bitrate_bps)
+                            .max(200_000);
+                        state.bitrate_bps.store(bps, Ordering::Relaxed);
+                    }
+                    // The pacer dropped whole queued video frames to stay inside
+                    // its latency bound, breaking the H.264 P-frame reference
+                    // chain. Request an IDR recovery keyframe (rate-limited so a
+                    // transient burst doesn't storm IDRs) instead of letting the
+                    // viewer freeze until the next periodic 5 s keyframe.
+                    let now = driver.runtime().now();
+                    if state.last_pacer_discard_kf.is_none_or(|t| {
+                        now.saturating_duration_since(t) >= PACER_DISCARD_KF_COOLDOWN
+                    }) {
+                        state.last_pacer_discard_kf = Some(now);
+                        let _ = event_tx.send(TransportEvent::KeyframeRequested);
+                        tracing::warn!(
+                            frames,
+                            packets,
+                            octets,
+                            target_kbps = (target_bitrate / 1000.0) as u32,
+                            "transport: pacer discarded queued video — requesting recovery keyframe"
+                        );
+                    } else {
+                        tracing::debug!(
+                            frames,
+                            packets,
+                            octets,
+                            target_bitrate,
+                            "transport: pacer discarded queued video"
+                        );
+                    }
                 }
-                tracing::debug!(
-                    frames,
-                    packets,
-                    octets,
-                    target_bitrate,
-                    "transport: pacer discarded queued video"
-                );
             }
             _ => {}
         }

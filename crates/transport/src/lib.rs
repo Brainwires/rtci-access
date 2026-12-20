@@ -244,6 +244,7 @@ pub struct TransportSender {
     cmd_tx: UnboundedSender<DriverCmd>,
     bitrate_bps: Arc<AtomicU32>,
     negotiated_high_profile: Arc<AtomicBool>,
+    pacer_paused: Arc<AtomicBool>,
 }
 
 impl TransportSender {
@@ -290,6 +291,15 @@ impl TransportSender {
     pub fn negotiated_h264_high_profile(&self) -> bool {
         self.negotiated_high_profile.load(Ordering::Relaxed)
     }
+
+    /// Whether `rtci`'s pacer has paused the video source because its outbound
+    /// queue exceeds half its queue time limit (`RTCRtpSender::target_bitrates`
+    /// returned `0.0`). While `true`, the host encoder should hold off encoding
+    /// new frames (keeping only the freshest raw capture frame) until the queue
+    /// drains so latency never builds up into multi-second lag.
+    pub fn is_pacer_paused(&self) -> bool {
+        self.pacer_paused.load(Ordering::Relaxed)
+    }
 }
 
 /// Owning handle to the transport driver thread and its event stream.
@@ -313,6 +323,8 @@ impl Transport {
         let driver_bitrate = bitrate_bps.clone();
         let negotiated_high_profile = Arc::new(AtomicBool::new(false));
         let driver_high_profile = negotiated_high_profile.clone();
+        let pacer_paused = Arc::new(AtomicBool::new(false));
+        let driver_pacer_paused = pacer_paused.clone();
         // Either role may hold TURN allocations (the engine gathers relay
         // candidates from its ICE servers): register every driver so the process can
         // release them before it exits or re-execs (see `release_turn_allocations`).
@@ -327,6 +339,7 @@ impl Transport {
                     event_tx,
                     driver_bitrate,
                     driver_high_profile,
+                    driver_pacer_paused,
                 ) {
                     tracing::error!("transport driver exited with error: {e:?}");
                 }
@@ -345,6 +358,7 @@ impl Transport {
                 cmd_tx,
                 bitrate_bps,
                 negotiated_high_profile,
+                pacer_paused,
             },
             event_rx,
             handle: Some(handle),
@@ -402,6 +416,11 @@ impl Transport {
     /// Whether H.264 High Profile was negotiated for the active session.
     pub fn negotiated_h264_high_profile(&self) -> bool {
         self.sender.negotiated_h264_high_profile()
+    }
+
+    /// Whether `rtci`'s pacer has temporarily paused the video source.
+    pub fn is_pacer_paused(&self) -> bool {
+        self.sender.is_pacer_paused()
     }
 }
 

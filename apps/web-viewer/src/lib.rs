@@ -677,6 +677,7 @@ fn start_latency_control(session: &Rc<Session>, receiver: RtcRtpReceiver) {
     // Previous cumulative (jitterBufferDelay, jitterBufferEmittedCount, packetsReceived, freezeCount).
     let prev = Rc::new(RefCell::new((0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64)));
     let last_kf_req = Rc::new(Cell::new(0.0_f64));
+    let stall_ticks = Rc::new(Cell::new(0u32));
     let cb = Closure::<dyn FnMut()>::new(move || {
         let (floor, ceil) = quality_bounds(&video);
         if buf_ms.get() > ceil {
@@ -690,6 +691,7 @@ fn start_latency_control(session: &Rc<Session>, receiver: RtcRtpReceiver) {
         let receiver = receiver.clone();
         let session = session_weak.clone();
         let last_kf_req = last_kf_req.clone();
+        let stall_ticks = stall_ticks.clone();
         spawn_local(async move {
             let Ok(stats) = JsFuture::from(pc.get_stats()).await else {
                 return;
@@ -708,29 +710,37 @@ fn start_latency_control(session: &Rc<Session>, receiver: RtcRtpReceiver) {
                 // idle screen! Only react when packets arrived (or the browser
                 // explicitly reported a freeze) yet no frames decoded.
                 if pkts_delta <= 0.0 && freezes_delta <= 0.0 {
+                    stall_ticks.set(0);
                     video.set_playback_rate(1.0);
                     let shrunk = (floor + (buf_ms.get() - floor) * 0.50).max(floor);
                     buf_ms.set(shrunk);
                     apply_jitter_target(&receiver, shrunk);
                     return;
                 }
+                let ticks = stall_ticks.get().saturating_add(1);
+                stall_ticks.set(ticks);
                 let n = (buf_ms.get() + 100.0).min(ceil);
                 buf_ms.set(n);
                 apply_jitter_target(&receiver, n);
                 video.set_playback_rate(1.0);
-                // Throttle keyframe requests to at most once per second.
+                // Require 3 consecutive stalled ticks (1.5 s) and a 3 s cooldown
+                // before requesting a keyframe so we never interrupt a keyframe
+                // that is still in flight across a slow link.
                 let now = now_ms();
-                if now - last_kf_req.get() >= 1000.0
+                if ticks >= 3
+                    && now - last_kf_req.get() >= 3000.0
                     && let Some(session) = session.upgrade()
                     && let Some(dc) = session.control.borrow().as_ref()
                 {
                     last_kf_req.set(now);
+                    stall_ticks.set(0);
                     let _ = dc.send_with_u8_array(&rmd_protocol::encode(
                         &rmd_protocol::request_keyframe(),
                     ));
                 }
                 return;
             }
+            stall_ticks.set(0);
             let target_s = buf_ms.get() / 1000.0;
             let delay = (jbd - pjbd) / emitted; // avg playout delay, seconds
             let excess = delay - target_s; // lag beyond our cushion → catch this up

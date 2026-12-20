@@ -283,6 +283,124 @@ fn resolution_cap_for_mode(mode: proto::QualityMode) -> Option<(u32, u32)> {
     }
 }
 
+/// WebRTC `maintain-framerate`-style adaptive resolution ladder driven by GCC's
+/// live target bitrate (similar to YouTube ABR / Chrome `VideoStreamEncoder`).
+///
+/// When available bandwidth drops on a constrained or congested link, stepping
+/// capture down on the GPU (720p → 540p → 360p → 270p) cuts pixel volume up to
+/// 7× so every frame — including keyframes — stays tiny and crosses the wire in
+/// tens of milliseconds instead of stalling for seconds. Hysteresis (2 s down,
+/// 4 s up with +35% headroom) prevents oscillation. Disabled in `Crisp` mode.
+#[derive(Debug, Clone)]
+struct AdaptiveResolution {
+    tier: usize,
+    last_mode: proto::QualityMode,
+    pending_dir: i8,
+    pending_since: Option<Instant>,
+}
+
+impl AdaptiveResolution {
+    const TIERS: [Option<(u32, u32)>; 4] = [
+        None,             // Tier 0: mode's base cap (720p in Responsive, native in Balanced)
+        Some((960, 540)), // Tier 1: ~1.8× fewer pixels than 720p
+        Some((640, 360)), // Tier 2: 4× fewer pixels than 720p
+        Some((480, 270)), // Tier 3: 7× fewer pixels than 720p (blurry but instant)
+    ];
+    /// Step down from tier `i` to `i + 1` when sustained below this bitrate (bps).
+    const DOWN_BPS: [u32; 3] = [1_100_000, 600_000, 320_000];
+    /// Step up from tier `i + 1` to `i` when sustained at/above this bitrate (bps).
+    const UP_BPS: [u32; 3] = [1_500_000, 900_000, 500_000];
+    const STEP_DOWN_HOLD: Duration = Duration::from_secs(2);
+    const STEP_UP_HOLD: Duration = Duration::from_secs(4);
+
+    fn new() -> Self {
+        Self {
+            tier: 0,
+            last_mode: proto::QualityMode::Balanced,
+            pending_dir: 0,
+            pending_since: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.tier = 0;
+        self.last_mode = proto::QualityMode::Balanced;
+        self.pending_dir = 0;
+        self.pending_since = None;
+    }
+
+    /// Effective capture resolution cap for `mode` at the current adaptive tier.
+    fn current_cap(&self, mode: proto::QualityMode) -> Option<(u32, u32)> {
+        if mode == proto::QualityMode::Crisp || self.tier == 0 {
+            return resolution_cap_for_mode(mode);
+        }
+        Self::TIERS[self.tier]
+    }
+
+    /// Feed the live effective bitrate target; returns `Some(new_cap)` when the
+    /// adaptive tier changes and capture should switch resolution.
+    fn update(
+        &mut self,
+        mode: proto::QualityMode,
+        bitrate_bps: u32,
+        now: Instant,
+    ) -> Option<Option<(u32, u32)>> {
+        if mode != self.last_mode {
+            // Mode switch (`SetQuality`) already applied the mode's base cap.
+            self.last_mode = mode;
+            self.tier = 0;
+            self.pending_dir = 0;
+            self.pending_since = None;
+            return None;
+        }
+        if mode == proto::QualityMode::Crisp {
+            return None;
+        }
+        let want_down = self.tier < Self::DOWN_BPS.len() && bitrate_bps < Self::DOWN_BPS[self.tier];
+        let want_up = self.tier > 0 && bitrate_bps >= Self::UP_BPS[self.tier - 1];
+        let dir: i8 = if want_down {
+            -1
+        } else if want_up {
+            1
+        } else {
+            0
+        };
+        if dir == 0 {
+            self.pending_dir = 0;
+            self.pending_since = None;
+            return None;
+        }
+        if dir != self.pending_dir {
+            self.pending_dir = dir;
+            self.pending_since = Some(now);
+            return None;
+        }
+        let hold = if dir < 0 {
+            Self::STEP_DOWN_HOLD
+        } else {
+            Self::STEP_UP_HOLD
+        };
+        if self
+            .pending_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= hold)
+        {
+            if dir < 0 {
+                self.tier += 1;
+            } else {
+                self.tier -= 1;
+            }
+            self.pending_dir = 0;
+            self.pending_since = None;
+            return Some(self.current_cap(mode));
+        }
+        None
+    }
+}
+
+/// Minimum gap between advisory keyframe requests (RTCP PLI, viewer
+/// `RequestKeyframe`, pacer discard) so a slow link never enters an IDR storm.
+const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_secs(2);
+
 /// Whether `ev` is a control `Data` envelope carrying a `MouseMove` input event.
 fn is_mouse_move_event(ev: &TransportEvent) -> bool {
     let TransportEvent::Data(bytes) = ev else {
@@ -489,11 +607,32 @@ where
     // unauthenticated DTLS session open indefinitely.
     let mut unauthorized_since: Option<Instant> = None;
     let mut unaccepted_hellos: u32 = 0;
+    let mut adaptive_res = AdaptiveResolution::new();
+    let mut last_kf_req_at: Option<Instant> = None;
 
     // Control / event loop: forward peer signaling in, react to transport events.
     loop {
         while let Some(msg) = signal.try_recv() {
             transport.feed_signal(msg);
+        }
+        // Adaptive resolution scaling (`maintain-framerate`): when GCC backs
+        // off on a congested link, step GPU capture resolution down so every
+        // frame stays small and real-time; step back up once bandwidth recovers.
+        if authorized.load(Ordering::Relaxed) {
+            let q = *stream_quality.lock().unwrap();
+            let eff_bps = match q.max_bitrate_bps {
+                Some(cap) => transport.target_bitrate_bps().min(cap),
+                None => transport.target_bitrate_bps(),
+            };
+            if let Some(new_cap) = adaptive_res.update(q.mode, eff_bps, Instant::now()) {
+                tracing::info!(
+                    target_kbps = eff_bps / 1000,
+                    cap = ?new_cap,
+                    mode = ?q.mode,
+                    "host: adaptive resolution tier changed to keep realtime framerate"
+                );
+                video.set_resolution_cap(new_cap);
+            }
         }
         // A different viewer device just took over. Tear down the current peer
         // connection and rebuild with a fresh offer aimed at the newcomer, rather
@@ -555,6 +694,8 @@ where
                     view_only = false;
                     *viewport_hint.lock().unwrap() = None;
                     *stream_quality.lock().unwrap() = StreamQuality::default();
+                    adaptive_res.reset();
+                    last_kf_req_at = None;
                     video.set_resolution_cap(None);
                     transport.set_max_bitrate_bps(None);
                     binding = Some(crate::identity::session_binding(
@@ -577,6 +718,8 @@ where
                     view_only = false;
                     *viewport_hint.lock().unwrap() = None;
                     *stream_quality.lock().unwrap() = StreamQuality::default();
+                    adaptive_res.reset();
+                    last_kf_req_at = None;
                     video.set_resolution_cap(None);
                     transport.set_max_bitrate_bps(None);
                     binding = None;
@@ -644,6 +787,8 @@ where
                         authorized.store(false, Ordering::Relaxed);
                         *viewport_hint.lock().unwrap() = None;
                         *stream_quality.lock().unwrap() = StreamQuality::default();
+                        adaptive_res.reset();
+                        last_kf_req_at = None;
                         video.set_resolution_cap(None);
                         transport.set_max_bitrate_bps(None);
                         unauthorized_since = None;
@@ -659,10 +804,16 @@ where
                 }
                 TransportEvent::Video { .. } => {} // host does not receive video
                 TransportEvent::KeyframeRequested => {
-                    // The viewer's RTCP (PLI/FIR) asked for a fresh keyframe after loss.
-                    // Force an IDR so it recovers now rather than waiting for the next
-                    // periodic keyframe. Cheap and idempotent (a swap-once flag).
-                    video.request_keyframe();
+                    // The viewer's RTCP (PLI/FIR) or a pacer discard asked for a
+                    // fresh keyframe. Rate-limit to avoid IDR storms on slow links.
+                    let now = Instant::now();
+                    if last_kf_req_at.is_none_or(|t| {
+                        now.saturating_duration_since(t) >= KEYFRAME_REQUEST_COOLDOWN
+                    }) {
+                        last_kf_req_at = Some(now);
+                        tracing::debug!("host: honoring transport keyframe request (PLI/pacer)");
+                        video.request_keyframe();
+                    }
                 }
             }
         }
@@ -728,8 +879,14 @@ impl LocalVideoPlane {
         // the capture controller (sets it on stream restart) and the encode thread.
         let force_keyframe = Arc::new(AtomicBool::new(true));
         // Capture -> frame channel. The controller owns the capture session so it
-        // can restart on a different display without disturbing the encode thread,
-        // which keeps reading the same channel.
+        // can restart on a different display or resolution without disturbing the
+        // encode thread, which keeps reading the same channel. Anchor every
+        // captured frame and idle keyframe to one shared monotonic wall clock so
+        // variable-FPS desktop / 24-30 fps video and capture restarts never drift
+        // or reset RTP timestamps.
+        let clock_epoch = Instant::now();
+        let capture_clock: capture::TimestampClock =
+            Arc::new(move || clock_epoch.elapsed().as_micros() as u64);
         let (frame_tx, frame_rx) = mpsc::channel();
         let capture_cfg = capture::CaptureConfig {
             width: cfg.width,
@@ -738,7 +895,7 @@ impl LocalVideoPlane {
             show_cursor: true,
             restore_token: cfg.screencast_restore_token.clone(),
             capture_source: cfg.capture_source,
-            ..Default::default()
+            clock: Some(capture_clock),
         };
         let ctl = CaptureController::start(
             capture_cfg,
@@ -759,6 +916,7 @@ impl LocalVideoPlane {
             zoom,
             viewport_hint,
             stream_quality,
+            clock_epoch,
         )?;
         Ok(Self { ctl })
     }
@@ -1085,7 +1243,8 @@ fn should_emit_idle_keyframe(force_pending: bool, since_last_send: Duration) -> 
 /// both apply zoom, bitrate, and packetization identically. When no zoom is active
 /// `crop_scale` returns `None` and the frame is encoded untouched (zero added cost).
 ///
-/// Returns `true` when an encoded frame was emitted and queued on the transport.
+/// Returns `Some((bytes, is_keyframe))` when an encoded frame was emitted and
+/// queued on the transport.
 fn encode_and_send(
     encoder: &mut dyn codec::Encoder,
     scaler: &mut codec::Scaler,
@@ -1094,7 +1253,7 @@ fn encode_and_send(
     frame: &capture::Frame,
     ts_micros: u64,
     force_keyframe: bool,
-) -> bool {
+) -> Option<(usize, bool)> {
     let rect = *zoom.lock().unwrap();
     let (data, width, height, stride) = match scaler.crop_scale(
         &frame.data,
@@ -1115,13 +1274,15 @@ fn encode_and_send(
     };
     match encoder.encode(data, width, height, stride, ts_micros, force_keyframe) {
         Ok(Some(ef)) => {
+            let bytes = ef.data.len();
+            let is_kf = ef.is_keyframe;
             sender.send_video(ef.data, ef.is_keyframe, ef.capture_ts_micros);
-            true
+            Some((bytes, is_kf))
         }
-        Ok(None) => false,
+        Ok(None) => None,
         Err(e) => {
             tracing::warn!(error=%e, "encode error");
-            false
+            None
         }
     }
 }
@@ -1136,6 +1297,7 @@ fn spawn_encode_thread(
     zoom: Arc<Mutex<codec::CropRect>>,
     viewport_hint: Arc<Mutex<Option<proto::ViewportHint>>>,
     stream_quality: Arc<Mutex<StreamQuality>>,
+    clock_epoch: Instant,
 ) -> anyhow::Result<()> {
     let enc_cfg = codec::EncoderConfig {
         width: cfg.width,
@@ -1163,12 +1325,16 @@ fn spawn_encode_thread(
             // the screen is static (an on-change capture backend delivers nothing
             // then). `Frame.data` is `Bytes`, so holding it is a cheap Arc bump.
             let mut last_frame: Option<capture::Frame> = None;
-            // When `last_frame` was captured, and when we last sent an access unit.
-            // The idle keyframe advances the capture ts by real elapsed time so the
-            // RTP timestamp moves forward (`send_video` steps from the ts delta).
-            let mut retained_at = Instant::now();
             let mut last_sent = Instant::now();
             let mut pending_frame = false;
+            // Lightweight 5-second stream telemetry window for live diagnostics.
+            let mut stats_since = Instant::now();
+            let mut stats_frames: u32 = 0;
+            let mut stats_keyframes: u32 = 0;
+            let mut stats_bytes: u64 = 0;
+            let mut stats_encode_us: u64 = 0;
+            let mut stats_pacer_skips: u32 = 0;
+            let mut stats_dropped: u32 = 0;
             let send_tiles = |envs: Vec<proto::Envelope>| {
                 if !authorized.load(Ordering::Relaxed) {
                     return;
@@ -1185,7 +1351,11 @@ fn spawn_encode_thread(
                 let min_frame_gap = quality
                     .max_fps
                     .map(|fps| Duration::from_secs_f64(1.0 / f64::from(fps.max(1))));
-                let wait = if pending_frame {
+                let wait = if sender.is_pacer_paused() {
+                    // Sleep up to ENCODE_POLL while the pacer drains instead of
+                    // busy-spinning on a pending frame.
+                    ENCODE_POLL
+                } else if pending_frame {
                     min_frame_gap
                         .map(|gap| gap.saturating_sub(last_sent.elapsed()).min(ENCODE_POLL))
                         .unwrap_or(Duration::ZERO)
@@ -1194,7 +1364,7 @@ fn spawn_encode_thread(
                 };
 
                 // Wait for the next captured frame, but wake on a timeout so the idle
-                // path (or a rate-paced pending frame) still runs promptly.
+                // path (or a rate-paced / pacer-unpaused pending frame) runs promptly.
                 let frame = match frame_rx.recv_timeout(wait) {
                     Ok(mut frame) => {
                         // Keep-latest: if we fell behind (encoding slower than capture,
@@ -1212,6 +1382,7 @@ fn spawn_encode_thread(
                             dropped += 1;
                         }
                         if dropped > 0 {
+                            stats_dropped = stats_dropped.saturating_add(dropped);
                             tracing::trace!(dropped, "encode: dropped stale frames to stay live");
                         }
                         Some(frame)
@@ -1228,9 +1399,15 @@ fn spawn_encode_thread(
                 if !authorized.load(Ordering::Relaxed) {
                     refiner.reset();
                     pending_frame = false;
+                    stats_since = Instant::now();
+                    stats_frames = 0;
+                    stats_keyframes = 0;
+                    stats_bytes = 0;
+                    stats_encode_us = 0;
+                    stats_pacer_skips = 0;
+                    stats_dropped = 0;
                     if let Some(f) = frame {
                         last_frame = Some(f);
-                        retained_at = Instant::now();
                     }
                     continue;
                 }
@@ -1258,75 +1435,129 @@ fn spawn_encode_thread(
 
                 if let Some(f) = frame {
                     last_frame = Some(f);
-                    retained_at = Instant::now();
                     pending_frame = true;
                 }
 
-                let force_pending = force_keyframe.load(Ordering::Relaxed);
-                let due_for_fps = min_frame_gap.is_none_or(|gap| last_sent.elapsed() >= gap);
+                // Honor `rtci`'s pacer backpressure: if the outbound pacer queue
+                // exceeded half its latency bound, hold off encoding new frames
+                // (while still keeping `last_frame` updated with keep-latest) so
+                // the queue drains cleanly instead of building multi-second lag or
+                // forcing pacer frame discards.
+                if sender.is_pacer_paused() {
+                    if pending_frame {
+                        stats_pacer_skips = stats_pacer_skips.saturating_add(1);
+                    }
+                } else {
+                    let force_pending = force_keyframe.load(Ordering::Relaxed);
+                    let due_for_fps = min_frame_gap.is_none_or(|gap| last_sent.elapsed() >= gap);
 
-                if pending_frame && (force_pending || due_for_fps) {
-                    if let Some(frame) = last_frame.as_ref() {
-                        let force = force_keyframe.swap(false, Ordering::Relaxed);
-                        let ts = frame
-                            .capture_ts_micros
-                            .saturating_add(retained_at.elapsed().as_micros() as u64);
-                        let emitted = encode_and_send(
-                            encoder.as_mut(),
-                            &mut scaler,
-                            &zoom,
-                            &sender,
-                            frame,
-                            ts,
-                            force,
+                    if pending_frame && (force_pending || due_for_fps) {
+                        if let Some(frame) = last_frame.as_ref() {
+                            let force = force_keyframe.swap(false, Ordering::Relaxed);
+                            let ts = frame.capture_ts_micros;
+                            let t0 = Instant::now();
+                            let emitted = encode_and_send(
+                                encoder.as_mut(),
+                                &mut scaler,
+                                &zoom,
+                                &sender,
+                                frame,
+                                ts,
+                                force,
+                            );
+                            let enc_us = t0.elapsed().as_micros() as u64;
+                            if force && emitted.is_none() {
+                                force_keyframe.store(true, Ordering::Relaxed);
+                            }
+                            let now = Instant::now();
+                            if let Some((bytes, is_kf)) = emitted {
+                                last_sent = now;
+                                stats_frames = stats_frames.saturating_add(1);
+                                stats_bytes = stats_bytes.saturating_add(bytes as u64);
+                                stats_encode_us = stats_encode_us.saturating_add(enc_us);
+                                if is_kf {
+                                    stats_keyframes = stats_keyframes.saturating_add(1);
+                                }
+                            }
+                            pending_frame = false;
+                            let tiles =
+                                refiner.on_frame(frame, active_hint.as_ref(), zoom_is_full, now);
+                            send_tiles(tiles);
+                        }
+                    } else if !pending_frame {
+                        // No new frame this interval. Re-emit a keyframe if one was
+                        // requested (PLI / RequestKeyframe / join) or the periodic interval
+                        // elapsed, so a static screen still recovers from loss and refreshes
+                        // late joiners — the encoder's own periodic IDR never fires here
+                        // because we never call `encode()` without a frame.
+                        if let Some(frame) = last_frame.as_ref()
+                            && should_emit_idle_keyframe(force_pending, last_sent.elapsed())
+                        {
+                            force_keyframe.store(false, Ordering::Relaxed);
+                            let ts = clock_epoch.elapsed().as_micros() as u64;
+                            let t0 = Instant::now();
+                            let emitted = encode_and_send(
+                                encoder.as_mut(),
+                                &mut scaler,
+                                &zoom,
+                                &sender,
+                                frame,
+                                ts,
+                                true,
+                            );
+                            let enc_us = t0.elapsed().as_micros() as u64;
+                            if let Some((bytes, is_kf)) = emitted {
+                                last_sent = Instant::now();
+                                stats_frames = stats_frames.saturating_add(1);
+                                stats_bytes = stats_bytes.saturating_add(bytes as u64);
+                                stats_encode_us = stats_encode_us.saturating_add(enc_us);
+                                if is_kf {
+                                    stats_keyframes = stats_keyframes.saturating_add(1);
+                                }
+                            } else if force_pending {
+                                force_keyframe.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        let tiles = refiner.on_idle(
+                            last_frame.as_ref(),
+                            active_hint.as_ref(),
+                            zoom_is_full,
+                            Instant::now(),
                         );
-                        if force && !emitted {
-                            force_keyframe.store(true, Ordering::Relaxed);
-                        }
-                        let now = Instant::now();
-                        if emitted {
-                            last_sent = now;
-                        }
-                        pending_frame = false;
-                        let tiles =
-                            refiner.on_frame(frame, active_hint.as_ref(), zoom_is_full, now);
                         send_tiles(tiles);
                     }
-                } else if !pending_frame {
-                    // No new frame this interval. Re-emit a keyframe if one was
-                    // requested (PLI / RequestKeyframe / join) or the periodic interval
-                    // elapsed, so a static screen still recovers from loss and refreshes
-                    // late joiners — the encoder's own periodic IDR never fires here
-                    // because we never call `encode()` without a frame.
-                    if let Some(frame) = last_frame.as_ref()
-                        && should_emit_idle_keyframe(force_pending, last_sent.elapsed())
-                    {
-                        force_keyframe.store(false, Ordering::Relaxed);
-                        let ts = frame
-                            .capture_ts_micros
-                            .saturating_add(retained_at.elapsed().as_micros() as u64);
-                        let emitted = encode_and_send(
-                            encoder.as_mut(),
-                            &mut scaler,
-                            &zoom,
-                            &sender,
-                            frame,
-                            ts,
-                            true,
+                }
+
+                let stats_elapsed = stats_since.elapsed();
+                if stats_elapsed >= Duration::from_secs(5) {
+                    if stats_frames > 0 || stats_pacer_skips > 0 {
+                        let secs = stats_elapsed.as_secs_f64();
+                        let fps = f64::from(stats_frames) / secs;
+                        let actual_kbps = ((stats_bytes as f64 * 8.0) / (secs * 1000.0)) as u32;
+                        let avg_enc_ms = if stats_frames > 0 {
+                            (stats_encode_us as f64 / f64::from(stats_frames)) / 1000.0
+                        } else {
+                            0.0
+                        };
+                        tracing::info!(
+                            fps = format_args!("{fps:.1}"),
+                            actual_kbps,
+                            target_kbps = target_bps / 1000,
+                            keyframes = stats_keyframes,
+                            avg_enc_ms = format_args!("{avg_enc_ms:.1}"),
+                            pacer_skips = stats_pacer_skips,
+                            dropped = stats_dropped,
+                            mode = ?quality.mode,
+                            "encode: stream stats (5s)"
                         );
-                        if emitted {
-                            last_sent = Instant::now();
-                        } else if force_pending {
-                            force_keyframe.store(true, Ordering::Relaxed);
-                        }
                     }
-                    let tiles = refiner.on_idle(
-                        last_frame.as_ref(),
-                        active_hint.as_ref(),
-                        zoom_is_full,
-                        Instant::now(),
-                    );
-                    send_tiles(tiles);
+                    stats_since = Instant::now();
+                    stats_frames = 0;
+                    stats_keyframes = 0;
+                    stats_bytes = 0;
+                    stats_encode_us = 0;
+                    stats_pacer_skips = 0;
+                    stats_dropped = 0;
                 }
             }
             tracing::info!("encode thread ended (capture closed)");
@@ -2421,6 +2652,7 @@ mod tests {
             std::sync::Arc::new(std::sync::Mutex::new(codec::CropRect::FULL)),
             std::sync::Arc::new(std::sync::Mutex::new(None)),
             std::sync::Arc::new(std::sync::Mutex::new(super::StreamQuality::default())),
+            Instant::now(),
         )
         .expect("encode thread");
 
@@ -2623,5 +2855,92 @@ mod tests {
             super::resolution_cap_for_mode(proto::QualityMode::Crisp),
             None
         );
+    }
+
+    #[test]
+    fn adaptive_resolution_steps_down_and_recovers_with_hysteresis() {
+        use super::AdaptiveResolution;
+        use std::time::Instant;
+        let t0 = Instant::now();
+        let mut ar = AdaptiveResolution::new();
+        // Prime mode switch to Responsive (resets to base 720p).
+        assert_eq!(
+            ar.update(proto::QualityMode::Responsive, 2_000_000, t0),
+            None
+        );
+        assert_eq!(
+            ar.current_cap(proto::QualityMode::Responsive),
+            Some((1280, 720))
+        );
+        // Transient dip (< 2s) does not step down.
+        assert_eq!(
+            ar.update(
+                proto::QualityMode::Responsive,
+                500_000,
+                t0 + Duration::from_millis(100)
+            ),
+            None
+        );
+        assert_eq!(
+            ar.update(
+                proto::QualityMode::Responsive,
+                500_000,
+                t0 + Duration::from_secs(1)
+            ),
+            None
+        );
+        // Sustained 2s dip steps down 720p -> 540p.
+        assert_eq!(
+            ar.update(
+                proto::QualityMode::Responsive,
+                500_000,
+                t0 + Duration::from_millis(2_100)
+            ),
+            Some(Some((960, 540)))
+        );
+        // Another 2s below 600 kbps steps 540p -> 360p.
+        assert_eq!(
+            ar.update(
+                proto::QualityMode::Responsive,
+                500_000,
+                t0 + Duration::from_secs(3)
+            ),
+            None
+        );
+        assert_eq!(
+            ar.update(
+                proto::QualityMode::Responsive,
+                500_000,
+                t0 + Duration::from_secs(5)
+            ),
+            Some(Some((640, 360)))
+        );
+        // Recovery needs 4s at >= 900 kbps to step back up 360p -> 540p.
+        assert_eq!(
+            ar.update(
+                proto::QualityMode::Responsive,
+                1_000_000,
+                t0 + Duration::from_secs(6)
+            ),
+            None
+        );
+        assert_eq!(
+            ar.update(
+                proto::QualityMode::Responsive,
+                1_000_000,
+                t0 + Duration::from_secs(10)
+            ),
+            Some(Some((960, 540)))
+        );
+        // Switching to Crisp resets tier to 0 and never downscales.
+        assert_eq!(
+            ar.update(
+                proto::QualityMode::Crisp,
+                200_000,
+                t0 + Duration::from_secs(11)
+            ),
+            None
+        );
+        assert_eq!(ar.current_cap(proto::QualityMode::Crisp), None);
     }
 }
