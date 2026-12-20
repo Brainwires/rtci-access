@@ -79,7 +79,15 @@ fn the_hosts_offer_writes_its_bundle_only_sections_in_the_form_browsers_accept()
     };
     let bitrate = Arc::new(AtomicU32::new(config.video_bitrate_bps));
     let high_profile = Arc::new(AtomicBool::new(false));
-    let (mut pc, _state) = host_session(&config, &bitrate, &high_profile, Instant::now()).unwrap();
+    let pacer_paused = Arc::new(AtomicBool::new(false));
+    let (mut pc, _state) = host_session(
+        &config,
+        &bitrate,
+        &high_profile,
+        &pacer_paused,
+        Instant::now(),
+    )
+    .unwrap();
     let offer = pc.create_offer(None).unwrap();
 
     let sections: Vec<&str> = offer.sdp.split("\r\nm=").skip(1).collect();
@@ -116,8 +124,15 @@ fn the_hosts_offer_advertises_h264_high_and_baseline_profiles() {
         };
         let bitrate = Arc::new(AtomicU32::new(config.video_bitrate_bps));
         let high_profile = Arc::new(AtomicBool::new(false));
-        let (mut pc, _state) =
-            host_session(&config, &bitrate, &high_profile, Instant::now()).unwrap();
+        let pacer_paused = Arc::new(AtomicBool::new(false));
+        let (mut pc, _state) = host_session(
+            &config,
+            &bitrate,
+            &high_profile,
+            &pacer_paused,
+            Instant::now(),
+        )
+        .unwrap();
         pc.create_offer(None).unwrap().sdp
     };
 
@@ -211,6 +226,8 @@ fn legacy_baseline_viewer_session(
         default_bitrate_bps: bitrate_bps.load(Ordering::Relaxed),
         max_bitrate_bps: bitrate_bps.load(Ordering::Relaxed),
         negotiated_high_profile: negotiated_high_profile.clone(),
+        pacer_paused: Arc::new(AtomicBool::new(false)),
+        last_pacer_discard_kf: None,
         is_host: false,
         negotiated_once: false,
         rebuild: false,
@@ -243,13 +260,15 @@ fn host_negotiates_high_with_modern_viewer_and_falls_back_to_baseline_with_legac
     {
         let h_br = Arc::new(AtomicU32::new(host_cfg.video_bitrate_bps));
         let h_hp = Arc::new(AtomicBool::new(false));
-        let (mut hpc, mut hstate) = host_session(&host_cfg, &h_br, &h_hp, now).unwrap();
+        let h_pp = Arc::new(AtomicBool::new(false));
+        let (mut hpc, mut hstate) = host_session(&host_cfg, &h_br, &h_hp, &h_pp, now).unwrap();
         let offer = hpc.create_offer(None).unwrap();
         hpc.set_local_description(now, offer.clone()).unwrap();
 
         let v_br = Arc::new(AtomicU32::new(viewer_cfg.video_bitrate_bps));
         let v_hp = Arc::new(AtomicBool::new(false));
-        let (mut vpc, _vstate) = viewer_session(&viewer_cfg, &v_br, &v_hp, now).unwrap();
+        let v_pp = Arc::new(AtomicBool::new(false));
+        let (mut vpc, _vstate) = viewer_session(&viewer_cfg, &v_br, &v_hp, &v_pp, now).unwrap();
         vpc.set_remote_description(now, offer).unwrap();
         let answer = vpc.create_answer(None).unwrap();
         vpc.set_local_description(now, answer.clone()).unwrap();
@@ -412,10 +431,19 @@ fn peer_with_high_flag(
     };
     let bitrate = Arc::new(AtomicU32::new(config.video_bitrate_bps));
     let high_profile = Arc::new(AtomicBool::new(false));
+    let pacer_paused = Arc::new(AtomicBool::new(false));
     (
         Peer { cmd, events },
         high_profile.clone(),
-        run_on(shared, config, cmd_rx, event_tx, bitrate, high_profile),
+        run_on(
+            shared,
+            config,
+            cmd_rx,
+            event_tx,
+            bitrate,
+            high_profile,
+            pacer_paused,
+        ),
     )
 }
 
@@ -1289,4 +1317,53 @@ mod fake_turn {
             }
         }
     }
+}
+
+/// Advancing the packetizer with `skip_samples` BEFORE `packetize(..., 0)` puts
+/// an idle-screen gap on the waking frame itself, NOT shifted onto the next
+/// frame (which previously created a +5 s synthetic jitter spike on every wake).
+#[test]
+fn rtp_timestamp_advances_before_packetize_without_shift_or_drift() {
+    let now = Instant::now();
+    let mut packetizer: Box<dyn Packetizer> = Box::new(new_packetizer(
+        now,
+        RTP_OUTBOUND_MTU,
+        H264_HIGH_PAYLOAD_TYPE,
+        0x1234_5678,
+        Box::new(rtci::rtp::codec::h264::H264Payloader::default()),
+        Box::new(rtci::rtp::sequence::new_random_sequencer()),
+        VIDEO_CLOCK_RATE,
+    ));
+    let nal = Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84]);
+    let mut base = None;
+    let mut offset = 0u64;
+
+    let mut send_at = |ts_micros: u64| -> u32 {
+        let delta = advance_rtp_samples(&mut base, &mut offset, ts_micros);
+        if delta > 0 {
+            packetizer.skip_samples(delta);
+        }
+        let pkts = packetizer.packetize(now, &nal, 0).expect("packetize");
+        assert!(!pkts.is_empty());
+        pkts[0].header.timestamp
+    };
+
+    // Frame 0 at t = 1.000 s.
+    let ts0 = send_at(1_000_000);
+    // 5-second static screen pause -> Frame 1 at t = 6.000 s gets +450_000 immediately.
+    let ts1 = send_at(6_000_000);
+    assert_eq!(ts1.wrapping_sub(ts0), 450_000);
+    // Frame 2 arrives 33.333 ms later -> exact 3000-tick delta (NOT 450_000!).
+    let ts2 = send_at(6_033_333);
+    assert_eq!(ts2.wrapping_sub(ts1), 2_999);
+    // Out-of-order / backward timestamp never rewinds the RTP clock.
+    let ts_back = send_at(5_500_000);
+    assert_eq!(ts_back, ts2);
+    // Zero cumulative rounding drift across 600 frames (10.000 s at 60 fps).
+    let mut ts_last = ts2;
+    for i in 1..=600u64 {
+        let t = 6_033_333 + (i * 1_000_000) / 60;
+        ts_last = send_at(t);
+    }
+    assert_eq!(ts_last.wrapping_sub(ts2), 900_000);
 }

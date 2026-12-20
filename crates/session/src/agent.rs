@@ -370,6 +370,9 @@ async fn run_agent_async(cfg: AgentConfig) -> anyhow::Result<()> {
     // Capture-control thread: owns the (non-Send) CaptureController and applies
     // resume/pause/select/cursor commands. Also owns the frame channel feeding the
     // encode thread.
+    let clock_epoch = Instant::now();
+    let capture_clock: rtci_capture::TimestampClock =
+        Arc::new(move || clock_epoch.elapsed().as_micros() as u64);
     let (frame_tx, frame_rx) = mpsc::channel::<rtci_capture::Frame>();
     let capture_cfg = rtci_capture::CaptureConfig {
         width: cfg.width,
@@ -378,7 +381,7 @@ async fn run_agent_async(cfg: AgentConfig) -> anyhow::Result<()> {
         show_cursor: true,
         restore_token: None,
         capture_source: cfg.capture_source,
-        ..Default::default()
+        clock: Some(capture_clock),
     };
     let fk_capture = force_keyframe.clone();
     let display_index = cfg.display_index;

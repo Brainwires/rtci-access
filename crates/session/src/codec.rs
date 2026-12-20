@@ -269,17 +269,19 @@ struct H264ScreenEncoder {
 
 /// Quality-floor QP cap for VideoToolbox (`1..=51`, lower = sharper text/edges).
 ///
-/// NOTE: On macOS VideoToolbox, setting a very low `MaxAllowedFrameQP` (e.g. 30)
-/// overrides `AverageBitRate` on complex/scrolling frames, causing multi-Mbps
-/// bursts even when GCC or the user capped bitrate lower. Only enforce QP=30 in
-/// `Crisp` mode; relax it in `Balanced` (38) and `Responsive` (44) so the
-/// bitrate ceiling is strictly honored and home uplinks don't saturate.
+/// NOTE: On macOS VideoToolbox, setting `MaxAllowedFrameQP` overrides
+/// `AverageBitRate` on complex/scrolling frames, causing large IDR bursts even
+/// when GCC or the user capped bitrate lower. Only enforce QP=30 in `Crisp`
+/// mode and QP=40 in `Balanced`; leave it unrestricted (`None`, full range up
+/// to QP 51) in `Responsive` mode so the encoder sacrifices visual sharpness
+/// (just like WebRTC's real-time rate controller) instead of bursting and
+/// adding seconds of latency.
 #[cfg(target_os = "macos")]
-fn vt_max_frame_qp(mode: rmd_protocol::QualityMode) -> u32 {
+fn vt_max_frame_qp(mode: rmd_protocol::QualityMode) -> Option<u32> {
     match mode {
-        rmd_protocol::QualityMode::Crisp => 30,
-        rmd_protocol::QualityMode::Balanced => 38,
-        rmd_protocol::QualityMode::Responsive => 44,
+        rmd_protocol::QualityMode::Crisp => Some(30),
+        rmd_protocol::QualityMode::Balanced => Some(40),
+        rmd_protocol::QualityMode::Responsive => None,
     }
 }
 
@@ -309,7 +311,7 @@ impl H264ScreenEncoder {
             };
             let max_qp = vt_max_frame_qp(quality_mode);
             let prioritize_speed = !matches!(quality_mode, rmd_protocol::QualityMode::Crisp);
-            let vt_cfg = VideoToolboxEncoderConfig::new(
+            let mut vt_cfg = VideoToolboxEncoderConfig::new(
                 VideoToolboxCodec::H264,
                 cfg.width,
                 cfg.height,
@@ -318,8 +320,10 @@ impl H264ScreenEncoder {
             )
             .with_input_format(VideoToolboxInputFormat::Bgra)
             .with_h264_profile(profile)
-            .with_max_frame_qp(max_qp)
             .with_prioritize_encoding_speed_over_quality(prioritize_speed);
+            if let Some(qp) = max_qp {
+                vt_cfg = vt_cfg.with_max_frame_qp(qp);
+            }
             match VideoToolboxEncoder::with_config(vt_cfg) {
                 Ok(enc) => {
                     tracing::info!(
@@ -330,7 +334,7 @@ impl H264ScreenEncoder {
                         bitrate_bps = cfg.bitrate_bps,
                         high_profile = cfg.high_profile,
                         quality_mode = ?quality_mode,
-                        max_frame_qp = max_qp,
+                        max_frame_qp = ?max_qp,
                         prioritize_speed,
                         "H.264 encoder initialized (direct BGRA hardware path)"
                     );
@@ -492,8 +496,14 @@ impl Encoder for H264ScreenEncoder {
 
         #[cfg(target_os = "macos")]
         if let H264EncBackend::VideoToolboxBgra(enc) = &mut self.backend {
-            match enc.encode_bgra_with_pts(bgra, stride as usize, capture_ts_micros, force_keyframe)
-            {
+            // Use constant frame-duration pacing inside VideoToolbox (`encode_bgra`,
+            // which feeds `1/fps` duration per frame) while preserving the real
+            // monotonic `capture_ts_micros` on `EncodedFrame` for RTP timestamps.
+            // Passing multi-second idle/pacer gaps as `CMTime` duration via
+            // `encode_bgra_with_pts` causes VideoToolbox's rate controller to budget
+            // `AverageBitRate * Δt` (100–300 KB!) into a single IDR, overflowing
+            // the pacer and triggering a 0.4 fps keyframe death spiral.
+            match enc.encode_bgra(bgra, stride as usize, force_keyframe) {
                 Ok(Some(encoded)) if !encoded.data.is_empty() => {
                     return Ok(Some(EncodedFrame {
                         data: Bytes::from(encoded.data),
