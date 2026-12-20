@@ -722,9 +722,17 @@ async fn event_loop(
     }
 
     loop {
-        // 1. Apply every queued application command.
+        // 1. Drain inbound media/data first so viewer mouse/keyboard input and
+        //    RTCP feedback are delivered immediately before we spend time
+        //    packetizing outbound video frames.
+        drain_reads(driver.pc_mut(), event_tx, state);
+
+        // 2. Apply every queued application command, prioritizing control/data
+        //    (input, signaling, bitrate caps) ahead of outbound video frames.
+        let mut deferred_video = Vec::new();
         loop {
             match cmd_rx.try_recv() {
+                Ok(cmd @ DriverCmd::Video { .. }) => deferred_video.push(cmd),
                 Ok(cmd) => {
                     if let CommandOutcome::Shutdown(done) =
                         handle_command(driver, event_tx, state, cmd)
@@ -737,13 +745,18 @@ async fn event_loop(
                 Err(TryRecvError::Disconnected) => return Ok(LoopOutcome::Shutdown(None)),
             }
         }
+        for cmd in deferred_video {
+            if let CommandOutcome::Shutdown(done) = handle_command(driver, event_tx, state, cmd) {
+                return Ok(LoopOutcome::Shutdown(done));
+            }
+        }
 
-        // 2. Hand what the commands produced to the sockets, then surface
+        // 3. Hand what the commands produced to the sockets, then surface
         //    connection-state and ICE-candidate events.
         driver.flush().context("driver flush")?;
         drain_events(driver, event_tx, state, &mut connected);
 
-        // 2b. A lost connection (host) or a new-session offer (viewer) asks us to
+        // 3b. A lost connection (host) or a new-session offer (viewer) asks us to
         //     rebuild a fresh peer connection rather than patch this one. A session
         //     that was up is over now: say so, so the app drops what it derived
         //     from it (authorization, channel binding) before anything from the
@@ -755,7 +768,7 @@ async fn event_loop(
             return Ok(LoopOutcome::Reconnect(state.pending_offer.take()));
         }
 
-        // 3. Drain inbound media / data.
+        // 4. Drain any inbound media / data surfaced during flush.
         drain_reads(driver.pc_mut(), event_tx, state);
 
         // 4. Publish the latest GCC estimate (host only). Like the fork's GccHandle,
@@ -795,16 +808,18 @@ async fn event_loop(
             // A deadline the pop above could not clear must not spin the loop.
             .max(Duration::from_millis(1));
 
-        // 6. Step the driver until something happens, or take the next command
-        //    first: a step is cancel-safe (what it waits for stays queued).
+        // 6. Step the driver until something happens, or take the next command:
+        //    poll `step` first so inbound UDP datagrams (viewer mouse/keyboard
+        //    input & TWCC ACKs) are never starved by a steady 60 fps stream of
+        //    outbound `DriverCmd::Video` frames. A step is cancel-safe.
         let woke = {
             let mut step = std::pin::pin!(driver.step(wait));
             let mut command = std::pin::pin!(cmd_rx.recv());
             std::future::poll_fn(|cx| {
-                if let Poll::Ready(cmd) = command.as_mut().poll(cx) {
-                    return Poll::Ready(Woke::Command(cmd));
+                if let Poll::Ready(res) = step.as_mut().poll(cx) {
+                    return Poll::Ready(Woke::Stepped(res));
                 }
-                step.as_mut().poll(cx).map(Woke::Stepped)
+                command.as_mut().poll(cx).map(Woke::Command)
             })
             .await
         };
@@ -1191,6 +1206,12 @@ fn drain_events(
                 target_bitrate,
                 ..
             } => {
+                if state.is_host && target_bitrate.is_finite() && target_bitrate > 0.0 {
+                    let bps = (target_bitrate.min(f64::from(u32::MAX)) as u32)
+                        .min(state.max_bitrate_bps)
+                        .max(200_000);
+                    state.bitrate_bps.store(bps, Ordering::Relaxed);
+                }
                 tracing::debug!(
                     frames,
                     packets,
