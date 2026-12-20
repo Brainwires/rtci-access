@@ -47,7 +47,7 @@ impl AgentConfig {
         AgentConfig {
             width: u32_env("RMD_WIDTH", 1920),
             height: u32_env("RMD_HEIGHT", 1080),
-            fps: u32_env("RMD_FPS", 30),
+            fps: u32_env("RMD_FPS", 60),
             bitrate_bps: u32_env("RMD_BITRATE", 8_000_000),
             // H.264 by default (matches the broker's transport default). AV1 would
             // need both sides configured; a follow-up passes the codec via the unit.

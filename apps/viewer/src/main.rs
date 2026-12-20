@@ -53,6 +53,12 @@ use winit::window::{Fullscreen, Window, WindowId};
 /// enough to keep latency low, large enough to not spin the CPU.
 const POLL_INTERVAL: Duration = Duration::from_millis(4);
 
+/// Minimum spacing between consecutive `MouseMove` sends on the native viewer
+/// (60 Hz). Leading-edge moves send immediately (0 ms delay); rapid follow-up
+/// moves coalesce to the freshest coordinates and flush immediately before any
+/// click or scroll so SCTP queues stay empty.
+const MOUSE_MOVE_COALESCE: Duration = Duration::from_millis(16);
+
 /// How often the viewer probes the host for round-trip latency.
 const PING_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -255,6 +261,10 @@ struct App {
     modifiers: u32,
     /// Last cursor position, normalized to [0, 1] over the window.
     last_cursor: (f64, f64),
+    /// When the last `MouseMove` was sent over the control channel.
+    last_move_sent: Instant,
+    /// Latest coalesced cursor position waiting for the next 60 Hz tick (or click).
+    pending_move: Option<(f64, f64)>,
 
     // async jobs + banners
     job: Option<Receiver<Job>>,
@@ -350,6 +360,8 @@ impl App {
             enable_audio: std::env::var("RMD_AUDIO").is_ok(),
             modifiers: 0,
             last_cursor: (0.0, 0.0),
+            last_move_sent: Instant::now() - MOUSE_MOVE_COALESCE,
+            pending_move: None,
             job: None,
             busy: None,
             error: id_err,
@@ -1663,13 +1675,23 @@ impl ApplicationHandler for App {
                 if self.forwarding_input(egui_consumed)
                     && let Some(s) = &self.session
                 {
-                    s.send_input(InputEvent::MouseMove(MouseMove { x, y }));
+                    if self.last_move_sent.elapsed() >= MOUSE_MOVE_COALESCE {
+                        self.pending_move = None;
+                        self.last_move_sent = Instant::now();
+                        s.send_input(InputEvent::MouseMove(MouseMove { x, y }));
+                    } else {
+                        self.pending_move = Some((x, y));
+                    }
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if self.forwarding_input(egui_consumed)
                     && let (Some(btn), Some(s)) = (map_mouse_button(button), &self.session)
                 {
+                    if let Some((mx, my)) = self.pending_move.take() {
+                        self.last_move_sent = Instant::now();
+                        s.send_input(InputEvent::MouseMove(MouseMove { x: mx, y: my }));
+                    }
                     let (x, y) = self.last_cursor;
                     s.send_input(InputEvent::MouseButton(MouseButton {
                         button: btn,
@@ -1688,6 +1710,10 @@ impl ApplicationHandler for App {
                         MouseScrollDelta::PixelDelta(p) => (p.x, p.y),
                     };
                     if let Some(s) = &self.session {
+                        if let Some((mx, my)) = self.pending_move.take() {
+                            self.last_move_sent = Instant::now();
+                            s.send_input(InputEvent::MouseMove(MouseMove { x: mx, y: my }));
+                        }
                         s.send_input(InputEvent::MouseScroll(MouseScroll { dx, dy }));
                     }
                 }
@@ -1731,6 +1757,15 @@ impl ApplicationHandler for App {
 
         // Apply any completed background job.
         self.poll_job();
+
+        // Flush any coalesced cursor move once its 60 Hz window elapses.
+        if self.screen == Screen::InSession
+            && self.last_move_sent.elapsed() >= MOUSE_MOVE_COALESCE
+            && let (Some((mx, my)), Some(s)) = (self.pending_move.take(), &self.session)
+        {
+            self.last_move_sent = Instant::now();
+            s.send_input(InputEvent::MouseMove(MouseMove { x: mx, y: my }));
+        }
 
         // Probe latency periodically while in a live session.
         if self.screen == Screen::InSession && self.last_ping.elapsed() >= PING_INTERVAL {

@@ -117,7 +117,7 @@ impl Default for HostConfig {
             display_index: 0,
             width: 1920,
             height: 1080,
-            fps: 30,
+            fps: 60,
             bitrate_bps: 8_000_000,
             device_name: "rmd-host".to_string(),
             ice_servers: Vec::new(),
@@ -268,6 +268,55 @@ pub(crate) fn spawn_host_transport(cfg: &HostConfig) -> anyhow::Result<Transport
         // the viewer is native or the browser web viewer (DTLS 1.2, no hybrids).
         require_post_quantum: false,
     })
+}
+
+/// Dynamic capture resolution cap per viewer quality mode.
+///
+/// `Responsive` caps capture to 1280×720 (aspect-fitted) so hardware capture
+/// downscales on the GPU before H.264 encode (2.25× fewer pixels → faster
+/// encode, smaller RTP bursts, smoother 60 fps updates). `Balanced` and `Crisp`
+/// keep the host's configured capture cap.
+fn resolution_cap_for_mode(mode: proto::QualityMode) -> Option<(u32, u32)> {
+    match mode {
+        proto::QualityMode::Responsive => Some((1280, 720)),
+        proto::QualityMode::Balanced | proto::QualityMode::Crisp => None,
+    }
+}
+
+/// Whether `ev` is a control `Data` envelope carrying a `MouseMove` input event.
+fn is_mouse_move_event(ev: &TransportEvent) -> bool {
+    let TransportEvent::Data(bytes) = ev else {
+        return false;
+    };
+    matches!(
+        proto::decode(bytes).ok().and_then(|e| e.payload),
+        Some(Payload::Input(proto::InputEvent {
+            event: Some(proto::input_event::Event::MouseMove(_)),
+        }))
+    )
+}
+
+/// Coalesce consecutive `MouseMove` events within a drained transport burst so
+/// a jitter spike jumps straight to the freshest cursor position without
+/// replaying stale intermediate moves ahead of clicks or keypresses. Every
+/// non-`MouseMove` event (`MouseButton`, `Key`, `MouseScroll`, `Ping`, …) acts
+/// as an ordering barrier.
+fn coalesce_mouse_moves(events: Vec<TransportEvent>) -> Vec<TransportEvent> {
+    if events.len() <= 1 {
+        return events;
+    }
+    let mut out = Vec::with_capacity(events.len());
+    let mut prev_was_move = false;
+    for ev in events {
+        let is_move = is_mouse_move_event(&ev);
+        if is_move && prev_was_move {
+            *out.last_mut().unwrap() = ev;
+        } else {
+            out.push(ev);
+            prev_was_move = is_move;
+        }
+    }
+    out
 }
 
 /// The video-source-agnostic host session core: access control, input injection,
@@ -476,133 +525,145 @@ where
             unauthorized_since = None;
             transport.request_ice_restart();
         }
-        // Block briefly on transport events so the loop isn't a busy-spin.
-        let Some(ev) = transport.recv_event_timeout(Duration::from_millis(4)) else {
+        // Block briefly on transport events so the loop isn't a busy-spin, then
+        // drain any immediately-queued burst and coalesce consecutive MouseMove
+        // frames so a jitter spike never replays stale cursor lag ahead of clicks.
+        let Some(first_ev) = transport.recv_event_timeout(Duration::from_millis(4)) else {
             continue;
         };
-        match ev {
-            TransportEvent::LocalSignal(msg) => {
-                if let Err(e) = signal.send(&msg) {
-                    tracing::warn!(error=%e, "failed to send local signaling");
-                }
-            }
-            TransportEvent::Connected {
-                local_fingerprint,
-                remote_fingerprint,
-            } => {
-                // DTLS is up, but the viewer is NOT trusted yet — it must send a
-                // Hello we accept. Until then no capture, no video, no input.
-                connected.store(true, Ordering::Relaxed);
-                authorized.store(false, Ordering::Relaxed);
-                was_authorized = false;
-                view_only = false;
-                *viewport_hint.lock().unwrap() = None;
-                *stream_quality.lock().unwrap() = StreamQuality::default();
-                transport.set_max_bitrate_bps(None);
-                binding = Some(crate::identity::session_binding(
-                    &remote_fingerprint,
-                    &local_fingerprint,
-                ));
-                peer_fingerprint = Some(remote_fingerprint.clone());
-                unauthorized_since = Some(Instant::now());
-                unaccepted_hellos = 0;
-                tracing::info!(
-                    viewer_fingerprint = %remote_fingerprint,
-                    "viewer connected (DTLS); awaiting authorization"
-                );
-            }
-            TransportEvent::Disconnected => {
-                tracing::warn!("remote session ended");
-                connected.store(false, Ordering::Relaxed);
-                authorized.store(false, Ordering::Relaxed);
-                was_authorized = false;
-                view_only = false;
-                *viewport_hint.lock().unwrap() = None;
-                *stream_quality.lock().unwrap() = StreamQuality::default();
-                transport.set_max_bitrate_bps(None);
-                binding = None;
-                peer_fingerprint = None;
-                unauthorized_since = None;
-                unaccepted_hellos = 0;
-                // Release any keys/buttons the viewer left held, so nothing leaks
-                // stuck into the host (or the next session) after disconnect.
-                if let Some(inj) = injector.as_deref_mut() {
-                    inj.release_all();
-                }
-                // Fresh throttle state for the next connection.
-                pw_throttle.reset();
-                // Stop capturing so nothing is grabbed (and the OS screen-share
-                // indicator clears) while no viewer is connected.
-                video.pause();
-                on_status(HostStatus::Ended);
-            }
-            TransportEvent::Data(bytes) => {
-                let send = |env: proto::Envelope| {
-                    transport.send_data(Bytes::from(proto::encode(&env)));
-                };
-                let set_max_bitrate = |cap: Option<u32>| {
-                    transport.set_max_bitrate_bps(cap);
-                };
-                let outcome = handle_control(
-                    &bytes,
-                    &send,
-                    &set_max_bitrate,
-                    &mut injector,
-                    &clipboard,
-                    &mut files,
-                    video.as_mut(),
-                    &access,
-                    &authorized,
-                    binding.as_ref(),
-                    peer_fingerprint.as_deref().unwrap_or("-"),
-                    cfg.identity.as_deref(),
-                    &cfg.device_name,
-                    to_proto_codec(cfg.video_codec),
-                    cfg.bitrate_bps,
-                    cfg.fps,
-                    cfg.connect_password.as_deref(),
-                    &mut pw_throttle,
-                    &zoom,
-                    &viewport_hint,
-                    &stream_quality,
-                    &mut view_only,
-                );
-                let drop_peer = match outcome {
-                    ControlOutcome::Accepted => {
-                        unauthorized_since = None;
-                        unaccepted_hellos = 0;
-                        false
+        let mut burst = Vec::with_capacity(8);
+        burst.push(first_ev);
+        while let Some(more) = transport.try_event() {
+            burst.push(more);
+        }
+        for ev in coalesce_mouse_moves(burst) {
+            match ev {
+                TransportEvent::LocalSignal(msg) => {
+                    if let Err(e) = signal.send(&msg) {
+                        tracing::warn!(error=%e, "failed to send local signaling");
                     }
-                    ControlOutcome::Rejected => true,
-                    ControlOutcome::PasswordPending => {
-                        unaccepted_hellos = unaccepted_hellos.saturating_add(1);
-                        unaccepted_hellos > MAX_HELLOS_PER_CONNECTION
-                    }
-                    ControlOutcome::Other => false,
-                };
-                if drop_peer {
-                    tracing::warn!("dropping the unauthorized peer (rebuilding the session)");
+                }
+                TransportEvent::Connected {
+                    local_fingerprint,
+                    remote_fingerprint,
+                } => {
+                    // DTLS is up, but the viewer is NOT trusted yet — it must send a
+                    // Hello we accept. Until then no capture, no video, no input.
+                    connected.store(true, Ordering::Relaxed);
                     authorized.store(false, Ordering::Relaxed);
+                    was_authorized = false;
+                    view_only = false;
                     *viewport_hint.lock().unwrap() = None;
                     *stream_quality.lock().unwrap() = StreamQuality::default();
+                    video.set_resolution_cap(None);
                     transport.set_max_bitrate_bps(None);
+                    binding = Some(crate::identity::session_binding(
+                        &remote_fingerprint,
+                        &local_fingerprint,
+                    ));
+                    peer_fingerprint = Some(remote_fingerprint.clone());
+                    unauthorized_since = Some(Instant::now());
+                    unaccepted_hellos = 0;
+                    tracing::info!(
+                        viewer_fingerprint = %remote_fingerprint,
+                        "viewer connected (DTLS); awaiting authorization"
+                    );
+                }
+                TransportEvent::Disconnected => {
+                    tracing::warn!("remote session ended");
+                    connected.store(false, Ordering::Relaxed);
+                    authorized.store(false, Ordering::Relaxed);
+                    was_authorized = false;
+                    view_only = false;
+                    *viewport_hint.lock().unwrap() = None;
+                    *stream_quality.lock().unwrap() = StreamQuality::default();
+                    video.set_resolution_cap(None);
+                    transport.set_max_bitrate_bps(None);
+                    binding = None;
+                    peer_fingerprint = None;
                     unauthorized_since = None;
-                    transport.request_ice_restart();
+                    unaccepted_hellos = 0;
+                    // Release any keys/buttons the viewer left held, so nothing leaks
+                    // stuck into the host (or the next session) after disconnect.
+                    if let Some(inj) = injector.as_deref_mut() {
+                        inj.release_all();
+                    }
+                    // Fresh throttle state for the next connection.
+                    pw_throttle.reset();
+                    // Stop capturing so nothing is grabbed (and the OS screen-share
+                    // indicator clears) while no viewer is connected.
+                    video.pause();
+                    on_status(HostStatus::Ended);
                 }
-                // The viewer just became authorized (accepted Hello) — surface the
-                // active session once, and start streaming.
-                if authorized.load(Ordering::Relaxed) && !was_authorized {
-                    was_authorized = true;
-                    tracing::warn!("★ REMOTE SESSION ACTIVE ★");
-                    on_status(HostStatus::Active);
+                TransportEvent::Data(bytes) => {
+                    let send = |env: proto::Envelope| {
+                        transport.send_data(Bytes::from(proto::encode(&env)));
+                    };
+                    let set_max_bitrate = |cap: Option<u32>| {
+                        transport.set_max_bitrate_bps(cap);
+                    };
+                    let outcome = handle_control(
+                        &bytes,
+                        &send,
+                        &set_max_bitrate,
+                        &mut injector,
+                        &clipboard,
+                        &mut files,
+                        video.as_mut(),
+                        &access,
+                        &authorized,
+                        binding.as_ref(),
+                        peer_fingerprint.as_deref().unwrap_or("-"),
+                        cfg.identity.as_deref(),
+                        &cfg.device_name,
+                        to_proto_codec(cfg.video_codec),
+                        cfg.bitrate_bps,
+                        cfg.fps,
+                        cfg.connect_password.as_deref(),
+                        &mut pw_throttle,
+                        &zoom,
+                        &viewport_hint,
+                        &stream_quality,
+                        &mut view_only,
+                    );
+                    let drop_peer = match outcome {
+                        ControlOutcome::Accepted => {
+                            unauthorized_since = None;
+                            unaccepted_hellos = 0;
+                            false
+                        }
+                        ControlOutcome::Rejected => true,
+                        ControlOutcome::PasswordPending => {
+                            unaccepted_hellos = unaccepted_hellos.saturating_add(1);
+                            unaccepted_hellos > MAX_HELLOS_PER_CONNECTION
+                        }
+                        ControlOutcome::Other => false,
+                    };
+                    if drop_peer {
+                        tracing::warn!("dropping the unauthorized peer (rebuilding the session)");
+                        authorized.store(false, Ordering::Relaxed);
+                        *viewport_hint.lock().unwrap() = None;
+                        *stream_quality.lock().unwrap() = StreamQuality::default();
+                        video.set_resolution_cap(None);
+                        transport.set_max_bitrate_bps(None);
+                        unauthorized_since = None;
+                        transport.request_ice_restart();
+                    }
+                    // The viewer just became authorized (accepted Hello) — surface the
+                    // active session once, and start streaming.
+                    if authorized.load(Ordering::Relaxed) && !was_authorized {
+                        was_authorized = true;
+                        tracing::warn!("★ REMOTE SESSION ACTIVE ★");
+                        on_status(HostStatus::Active);
+                    }
                 }
-            }
-            TransportEvent::Video { .. } => {} // host does not receive video
-            TransportEvent::KeyframeRequested => {
-                // The viewer's RTCP (PLI/FIR) asked for a fresh keyframe after loss.
-                // Force an IDR so it recovers now rather than waiting for the next
-                // periodic keyframe. Cheap and idempotent (a swap-once flag).
-                video.request_keyframe();
+                TransportEvent::Video { .. } => {} // host does not receive video
+                TransportEvent::KeyframeRequested => {
+                    // The viewer's RTCP (PLI/FIR) asked for a fresh keyframe after loss.
+                    // Force an IDR so it recovers now rather than waiting for the next
+                    // periodic keyframe. Cheap and idempotent (a swap-once flag).
+                    video.request_keyframe();
+                }
             }
         }
     }
@@ -628,6 +689,11 @@ pub(crate) trait VideoPlane {
     fn select(&mut self, id: u32);
     /// Bake the OS cursor into the captured video, or not.
     fn set_show_cursor(&mut self, show: bool);
+    /// Optional dynamic capture resolution cap (e.g. `Some((1280, 720))` in
+    /// `Responsive` mode so hardware capture scales down before encode, cutting
+    /// pixel count 2.25× for fluid 60 fps updates). `None` restores the host's
+    /// configured cap.
+    fn set_resolution_cap(&mut self, _cap: Option<(u32, u32)>) {}
     /// Emit an IDR now (viewer join / decoder PLI).
     fn request_keyframe(&mut self);
     /// The captured output's rect for absolute-pointer mapping, if known.
@@ -714,6 +780,9 @@ impl VideoPlane for LocalVideoPlane {
     fn set_show_cursor(&mut self, show: bool) {
         self.ctl.set_show_cursor(show);
     }
+    fn set_resolution_cap(&mut self, cap: Option<(u32, u32)>) {
+        self.ctl.set_resolution_cap(cap);
+    }
     fn request_keyframe(&mut self) {
         self.ctl.force_keyframe.store(true, Ordering::Relaxed);
     }
@@ -754,6 +823,9 @@ fn fit_display_aspect(disp_w: u32, disp_h: u32, cap_w: u32, cap_h: u32) -> (u32,
 /// capture source (driven by broker control messages instead of a local viewer).
 pub(crate) struct CaptureController {
     config: capture::CaptureConfig,
+    /// Optional viewer-driven capture resolution cap (`QualityMode::Responsive`
+    /// caps to 1280×720 so GPU capture scales down before H.264 encode).
+    resolution_cap: Option<(u32, u32)>,
     frame_tx: mpsc::Sender<capture::Frame>,
     displays: Vec<capture::DisplayInfo>,
     current: usize,
@@ -782,6 +854,7 @@ impl CaptureController {
         let displays = capture::list_displays().unwrap_or_default();
         Ok(Self {
             config,
+            resolution_cap: None,
             frame_tx,
             displays,
             current: display_index,
@@ -798,13 +871,48 @@ impl CaptureController {
     /// so switching to a differently-shaped display re-fits correctly.
     fn fitted_config(&self) -> capture::CaptureConfig {
         let mut cfg = self.config.clone();
+        let (cap_w, cap_h) = match self.resolution_cap {
+            Some((rw, rh)) => (self.config.width.min(rw), self.config.height.min(rh)),
+            None => (self.config.width, self.config.height),
+        };
         if let Some(d) = self.displays.get(self.current) {
-            let (w, h) =
-                fit_display_aspect(d.width, d.height, self.config.width, self.config.height);
+            let (w, h) = fit_display_aspect(d.width, d.height, cap_w, cap_h);
             cfg.width = w;
             cfg.height = h;
+        } else {
+            cfg.width = cap_w;
+            cfg.height = cap_h;
         }
         cfg
+    }
+
+    /// Update the dynamic resolution cap (`Responsive` mode uses 1280×720 for
+    /// 2.25× lower pixel volume and faster 60 fps encode). Restarts capture
+    /// cleanly only if the fitted capture dimensions actually changed while live.
+    pub(crate) fn set_resolution_cap(&mut self, cap: Option<(u32, u32)>) {
+        if self.resolution_cap == cap {
+            return;
+        }
+        let prev = self.fitted_config();
+        self.resolution_cap = cap;
+        let next = self.fitted_config();
+        if self.handle.is_none() || (prev.width == next.width && prev.height == next.height) {
+            return;
+        }
+        match capture::start_capture(next.clone(), self.current, self.frame_tx.clone()) {
+            Ok(handle) => {
+                let token = handle.restore_token();
+                self.handle = Some(handle);
+                self.absorb_restore_token(token);
+                self.force_keyframe.store(true, Ordering::Relaxed);
+                tracing::info!(
+                    width = next.width,
+                    height = next.height,
+                    "capture resolution updated for quality mode"
+                );
+            }
+            Err(e) => tracing::warn!(error=%e, "failed to restart capture for resolution cap"),
+        }
     }
 
     /// Persist a portal restore token the capture backend just obtained, so the
@@ -953,10 +1061,10 @@ impl CaptureController {
 }
 
 /// How long the encode thread waits for a new captured frame before falling
-/// through to its idle path. Small enough that a keyframe request or a settled
-/// zoomed-viewport crisp tile is answered promptly on a static screen, large
-/// enough not to spin.
-const ENCODE_POLL: Duration = Duration::from_millis(60);
+/// through to its idle path. Small enough (one 60 Hz frame) that a keyframe
+/// request or a paced frame is answered almost immediately, large enough not
+/// to spin.
+const ENCODE_POLL: Duration = Duration::from_millis(16);
 /// Wall-clock period for a keyframe when no new frame is arriving. Long enough
 /// that static screens don't thrash hardware encoder rate control every 2 s
 /// (PLI / NACK still trigger immediate keyframes on loss), while still
@@ -1134,6 +1242,7 @@ fn spawn_encode_thread(
                     None => sender.target_bitrate_bps(),
                 };
                 encoder.set_target_bitrate(target_bps);
+                encoder.set_target_fps(quality.max_fps.unwrap_or(enc_cfg.fps));
                 encoder.set_h264_high_profile(sender.negotiated_h264_high_profile());
                 encoder.set_quality_mode(quality.mode);
 
@@ -1634,6 +1743,7 @@ fn handle_control(
                 mode,
             };
             *stream_quality.lock().unwrap() = next;
+            video.set_resolution_cap(resolution_cap_for_mode(mode));
             set_max_bitrate(max_bitrate_bps);
             tracing::info!(
                 max_bitrate_bps = ?max_bitrate_bps,
@@ -2459,6 +2569,59 @@ mod tests {
         assert_eq!(
             *h.max_bitrate_updates.lock().unwrap(),
             vec![Some(1_500_000), None]
+        );
+    }
+
+    #[test]
+    fn coalesce_mouse_moves_keeps_latest_and_preserves_click_barriers() {
+        use proto::input_event::Event;
+        let mv = |x: f64| {
+            rmd_transport::TransportEvent::Data(bytes::Bytes::from(proto::encode(&proto::input(
+                Event::MouseMove(proto::MouseMove { x, y: 0.5 }),
+            ))))
+        };
+        let click = || {
+            rmd_transport::TransportEvent::Data(bytes::Bytes::from(proto::encode(&proto::input(
+                Event::MouseButton(proto::MouseButton {
+                    button: 1,
+                    pressed: true,
+                    x: 0.3,
+                    y: 0.5,
+                }),
+            ))))
+        };
+
+        let burst = vec![mv(0.1), mv(0.2), mv(0.3), click(), mv(0.4), mv(0.5)];
+        let out = super::coalesce_mouse_moves(burst);
+        assert_eq!(out.len(), 3);
+
+        let decode_x = |ev: &rmd_transport::TransportEvent| match ev {
+            rmd_transport::TransportEvent::Data(b) => match proto::decode(b).unwrap().payload {
+                Some(Payload::Input(proto::InputEvent {
+                    event: Some(Event::MouseMove(m)),
+                })) => Some(m.x),
+                _ => None,
+            },
+            _ => None,
+        };
+        assert_eq!(decode_x(&out[0]), Some(0.3));
+        assert_eq!(decode_x(&out[1]), None); // click barrier preserved
+        assert_eq!(decode_x(&out[2]), Some(0.5));
+    }
+
+    #[test]
+    fn resolution_cap_for_mode_only_scales_responsive() {
+        assert_eq!(
+            super::resolution_cap_for_mode(proto::QualityMode::Responsive),
+            Some((1280, 720))
+        );
+        assert_eq!(
+            super::resolution_cap_for_mode(proto::QualityMode::Balanced),
+            None
+        );
+        assert_eq!(
+            super::resolution_cap_for_mode(proto::QualityMode::Crisp),
+            None
         );
     }
 }

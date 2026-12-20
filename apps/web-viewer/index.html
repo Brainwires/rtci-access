@@ -395,27 +395,27 @@
   <div id="setdlg" class="dlg hidden"><div class="dlgbox">
     <div class="dlgtitle" style="margin-bottom:12px">Settings</div>
     <div class="setcol">
-      <div class="sethead"><div class="setname">Bandwidth &amp; latency</div><span class="setval" id="qmodeval">Balanced</span></div>
+      <div class="sethead"><div class="setname">Bandwidth &amp; latency</div><span class="setval" id="qmodeval">Responsive</span></div>
       <div class="seg full" id="setqmode">
         <button data-q="responsive">Responsive</button>
         <button data-q="balanced">Balanced</button>
         <button data-q="crisp">Crisp</button>
       </div>
-      <div class="setdesc" id="qmodedesc">Balances video sharpness and low latency. Pick Responsive on tight home uplinks so mouse &amp; screen stay snappy.</div>
+      <div class="setdesc" id="qmodedesc">Fastest input &amp; fluid 60 fps updates (720p · 2.5 Mbps · low-latency encode, pauses zoomed PNG bursts).</div>
       <div class="qstats" id="qstats"><span>Live link</span><b id="qstatsval">Waiting for video…</b></div>
     </div>
     <div class="setcol">
-      <div class="sethead"><div class="setname">Max bitrate</div><span class="setval" id="qbrval">3.0 Mbps</span></div>
-      <input type="range" class="qrange" id="qbr" min="0" max="7" step="1" value="4" aria-label="Max video bitrate">
+      <div class="sethead"><div class="setname">Max bitrate</div><span class="setval" id="qbrval">2.5 Mbps</span></div>
+      <input type="range" class="qrange" id="qbr" min="0" max="8" step="1" value="4" aria-label="Max video bitrate">
       <div class="setdesc">Caps the host encoder &amp; congestion controller so video can't saturate your uplink.</div>
     </div>
     <div class="setrow">
       <div class="setlabel"><div class="setname">Max frame rate</div>
-        <div class="setdesc">Lower FPS cuts packet bursts on slower links.</div></div>
+        <div class="setdesc">Higher FPS keeps cursor &amp; typing fluid; lower cuts bursts on slow links.</div></div>
       <div class="seg" id="setqfps">
-        <button data-f="15">15</button>
         <button data-f="20">20</button>
         <button data-f="30">30</button>
+        <button data-f="60">60</button>
         <button data-f="0">Auto</button>
       </div>
     </div>
@@ -535,15 +535,15 @@
     const applyDragMode=()=>{ vid.dataset.dragmode=dragMode; };
     applyDragMode();
     // ---- Settings modal (bandwidth/latency balance + drag-select + leave confirm) ----
-    const QUAL_KEY='rmd_quality_v1';
-    const BR_STEPS=[500_000,1_000_000,1_500_000,2_000_000,3_000_000,5_000_000,8_000_000,0];
+    const QUAL_KEY='rmd_quality_v2';
+    const BR_STEPS=[500_000,1_000_000,1_500_000,2_000_000,2_500_000,4_000_000,6_000_000,8_000_000,0];
     const Q_PRESETS={
-      responsive:{mode:'responsive',maxBitrateBps:1_500_000,maxFps:20,
-        label:'Responsive',desc:'Prioritizes snappy mouse & zero bufferbloat (1.5 Mbps · 20 fps · relaxed QP, pauses zoomed PNG bursts).'},
-      balanced:{mode:'balanced',maxBitrateBps:3_000_000,maxFps:30,
-        label:'Balanced',desc:'Balances sharp desktop text with gentle uplink usage (3 Mbps · 30 fps · adaptive QP).'},
+      responsive:{mode:'responsive',maxBitrateBps:2_500_000,maxFps:60,
+        label:'Responsive',desc:'Fastest input & fluid 60 fps updates (720p · 2.5 Mbps · low-latency encode, pauses zoomed PNG bursts).'},
+      balanced:{mode:'balanced',maxBitrateBps:4_000_000,maxFps:60,
+        label:'Balanced',desc:'Sharp 1080p with fluid 60 fps & fast encode (4 Mbps · adaptive QP).'},
       crisp:{mode:'crisp',maxBitrateBps:0,maxFps:30,
-        label:'Crisp',desc:'Maximum text clarity (up to host 8 Mbps · 30 fps · tight QP=30 + lossless zoomed PNG tiles).'}
+        label:'Crisp',desc:'Maximum text clarity (1080p · up to 8 Mbps · 30 fps · tight QP=30 + lossless zoomed PNG tiles).'}
     };
     const loadQuality=()=>{
       try{
@@ -554,7 +554,7 @@
           maxFps:Number.isFinite(raw.maxFps)?raw.maxFps:Q_PRESETS[raw.mode].maxFps
         };
       }catch(_){}
-      return {...Q_PRESETS.balanced};
+      return {...Q_PRESETS.responsive};
     };
     let qual=loadQuality();
     const fmtBr=bps=>!bps?'Auto (host max)':(bps>=1_000_000?(bps/1_000_000).toFixed(bps%1_000_000?1:0)+' Mbps':Math.round(bps/1000)+' kbps');
@@ -604,16 +604,17 @@
     });
 
     // Live link stats readout (polled 1/s ONLY while Settings is open).
-    let statsTimer=null, prevBytes=0, prevTs=0;
+    let statsTimer=null, prevBytes=0, prevTs=0, prevJbd=0, prevJbe=0;
     const pollStats=async()=>{
       const pc=window.__rmdPc;
       if(!pc||typeof pc.getStats!=='function'){ $('qstatsval').textContent='Not connected'; return; }
       try{
         const rep=await pc.getStats();
-        let bytes=0, ts=0, fps=null, rttMs=null;
+        let bytes=0, ts=0, fps=null, rttMs=null, bufMs=null, jbd=0, jbe=0;
         rep.forEach(r=>{
           if(r.type==='inbound-rtp'&&r.kind==='video'){
             bytes=r.bytesReceived||0; ts=r.timestamp||0;
+            jbd=r.jitterBufferDelay||0; jbe=r.jitterBufferEmittedCount||0;
             if(typeof r.framesPerSecond==='number') fps=Math.round(r.framesPerSecond);
           }
           if(r.type==='candidate-pair'&&(r.nominated||r.state==='succeeded')&&typeof r.currentRoundTripTime==='number'){
@@ -625,14 +626,18 @@
           const mbps=((bytes-prevBytes)*8)/((ts-prevTs)*1000);
           brTxt=mbps>=1?mbps.toFixed(2)+' Mbps':Math.round(mbps*1000)+' kbps';
         }
-        prevBytes=bytes; prevTs=ts;
+        if(prevJbe&&jbe>prevJbe&&jbd>=prevJbd){
+          bufMs=Math.round(((jbd-prevJbd)/(jbe-prevJbe))*1000);
+        }
+        prevBytes=bytes; prevTs=ts; prevJbd=jbd; prevJbe=jbe;
         const parts=[brTxt];
         if(fps!==null) parts.push(fps+' fps');
         if(rttMs!==null) parts.push(rttMs+' ms RTT');
+        if(bufMs!==null) parts.push(bufMs+' ms buf');
         $('qstatsval').textContent=parts.join(' · ');
       }catch(_){}
     };
-    const stopStats=()=>{ if(statsTimer){ clearInterval(statsTimer); statsTimer=null; } prevBytes=0; prevTs=0; };
+    const stopStats=()=>{ if(statsTimer){ clearInterval(statsTimer); statsTimer=null; } prevBytes=0; prevTs=0; prevJbd=0; prevJbe=0; };
 
     const EXIT_KEY='rmd_exit_confirm';               // '0' = skip the confirm; else ask
     const askOnExit=()=>localStorage.getItem(EXIT_KEY)!=='0';

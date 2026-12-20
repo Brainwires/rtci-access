@@ -6,7 +6,7 @@
 //! | env | default | meaning |
 //! |-----|---------|---------|
 //! | `RMD_DISPLAY`     | `0`         | display index to capture |
-//! | `RMD_WIDTH/HEIGHT/FPS/BITRATE` | 1920/1080/30/8000000 | encode params (also `rmdd set width/height/fps/bitrate <v>`, which wins over the env) |
+//! | `RMD_WIDTH/HEIGHT/FPS/BITRATE` | 1920/1080/60/8000000 | encode params (also `rmdd set width/height/fps/bitrate <v>`, which wins over the env) |
 //! | `RMD_NAME`        | hostname    | this device's name |
 //! | `RMD_ICE`         | (none)      | comma-separated STUN/TURN URLs |
 //! | `RMD_RENDEZVOUS_URL` | (none)   | `wss://host/ws` — use rendezvous if set |
@@ -1684,7 +1684,7 @@ fn main() -> anyhow::Result<()> {
         display_index: env_or("RMD_DISPLAY", 0),
         width: setting_or_env_or(sref, sset::KEY_WIDTH, "RMD_WIDTH", 1920),
         height: setting_or_env_or(sref, sset::KEY_HEIGHT, "RMD_HEIGHT", 1080),
-        fps: setting_or_env_or(sref, sset::KEY_FPS, "RMD_FPS", 30),
+        fps: setting_or_env_or(sref, sset::KEY_FPS, "RMD_FPS", 60),
         bitrate_bps: setting_or_env_or(sref, sset::KEY_BITRATE, "RMD_BITRATE", 8_000_000),
         device_name: std::env::var("RMD_NAME").unwrap_or_else(|_| {
             std::env::var("HOSTNAME").unwrap_or_else(|_| "rmd-host".to_string())

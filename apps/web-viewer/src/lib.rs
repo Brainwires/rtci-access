@@ -650,20 +650,20 @@ fn schedule_reconnect(app: Rc<App>) {
 /// Pin video playback to the live edge. WebRTC playout latency creeps up over a
 /// session — a network burst, or the phone being backgrounded and resumed, leaves
 /// the jitter buffer full — and the browser doesn't reliably drain it, so the view
-/// falls behind "live". We (1) ask the receiver to keep its buffer minimal, and
-/// (2) sample the jitter-buffer delay once a second and, when it grows, play a
-/// touch faster to *drain* the backlog and catch up — never dropping frames. The
-/// hint is re-asserted every tick, so a background→resume self-heals within a second.
+/// falls behind "live". We (1) ask the receiver to keep its buffer minimal (mode-
+/// aware floor: 0 ms in Responsive, 15 ms in Balanced, 30 ms in Crisp), and
+/// (2) sample inbound stats every 500 ms so backlog drains fast without ever
+/// mistaking a static desktop (on-change capture sending 0 packets) for a freeze.
 fn start_latency_control(session: &Rc<Session>, receiver: RtcRtpReceiver) {
-    // ADAPTIVE jitter buffer. A fixed target of 0 gives the lowest latency on a good
-    // link but starves (freezes) on a slow/jittery one, where a cushion is needed to
-    // ride out late frames. So we keep the target small when playback is smooth and
-    // GROW it whenever the video actually freezes (a whole second with no frames
-    // played), then shrink it back once things settle — low latency when we can,
-    // smoothness when we must.
-    let buf_ms = Rc::new(Cell::new(80.0f64)); // current jitterBufferTarget, ms
-    const FLOOR: f64 = 50.0;
-    const CEIL: f64 = 1000.0;
+    let quality_bounds = |video: &HtmlVideoElement| -> (f64, f64) {
+        match video.dataset().get("qualityMode").as_deref() {
+            Some("responsive") => (0.0, 250.0),
+            Some("crisp") => (30.0, 500.0),
+            _ => (15.0, 350.0),
+        }
+    };
+    let (init_floor, _) = quality_bounds(&session.video);
+    let buf_ms = Rc::new(Cell::new(init_floor.max(10.0)));
     apply_jitter_target(&receiver, buf_ms.get());
     let Some(window) = web_sys::window() else {
         return;
@@ -674,10 +674,14 @@ fn start_latency_control(session: &Rc<Session>, receiver: RtcRtpReceiver) {
     // to request a keyframe. Weak (not a clone of the Rc) so this leaked interval
     // closure doesn't keep the session alive past teardown.
     let session_weak = Rc::downgrade(session);
-    // Previous cumulative (jitterBufferDelay, jitterBufferEmittedCount) so we can
-    // derive the delay over just the last interval, not the lifetime average.
-    let prev = Rc::new(RefCell::new((0.0_f64, 0.0_f64)));
+    // Previous cumulative (jitterBufferDelay, jitterBufferEmittedCount, packetsReceived, freezeCount).
+    let prev = Rc::new(RefCell::new((0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64)));
+    let last_kf_req = Rc::new(Cell::new(0.0_f64));
     let cb = Closure::<dyn FnMut()>::new(move || {
+        let (floor, ceil) = quality_bounds(&video);
+        if buf_ms.get() > ceil {
+            buf_ms.set(ceil);
+        }
         apply_jitter_target(&receiver, buf_ms.get());
         let pc = pc.clone();
         let video = video.clone();
@@ -685,30 +689,42 @@ fn start_latency_control(session: &Rc<Session>, receiver: RtcRtpReceiver) {
         let buf_ms = buf_ms.clone();
         let receiver = receiver.clone();
         let session = session_weak.clone();
+        let last_kf_req = last_kf_req.clone();
         spawn_local(async move {
             let Ok(stats) = JsFuture::from(pc.get_stats()).await else {
                 return;
             };
-            let Some((jbd, jbe)) = inbound_video_jitter_totals(&stats) else {
+            let Some((jbd, jbe, pkts, freezes)) = inbound_video_jitter_totals(&stats) else {
                 return;
             };
-            let (pjbd, pjbe) = *prev.borrow();
-            *prev.borrow_mut() = (jbd, jbe);
+            let (pjbd, pjbe, ppkts, pfreezes) = *prev.borrow();
+            *prev.borrow_mut() = (jbd, jbe, pkts, freezes);
             let emitted = jbe - pjbe;
+            let pkts_delta = pkts - ppkts;
+            let freezes_delta = freezes - pfreezes;
             if emitted <= 0.0 {
-                // A whole second with no frames played = a freeze. Add a cushion and
-                // apply it immediately so the buffer can refill instead of starving.
-                let n = (buf_ms.get() + 250.0).min(CEIL);
+                // On-change desktop capture sends zero packets while the screen is
+                // static — NEVER grow the jitter buffer or spam keyframes for an
+                // idle screen! Only react when packets arrived (or the browser
+                // explicitly reported a freeze) yet no frames decoded.
+                if pkts_delta <= 0.0 && freezes_delta <= 0.0 {
+                    video.set_playback_rate(1.0);
+                    let shrunk = (floor + (buf_ms.get() - floor) * 0.50).max(floor);
+                    buf_ms.set(shrunk);
+                    apply_jitter_target(&receiver, shrunk);
+                    return;
+                }
+                let n = (buf_ms.get() + 100.0).min(ceil);
                 buf_ms.set(n);
                 apply_jitter_target(&receiver, n);
                 video.set_playback_rate(1.0);
-                // A freeze often means the decoder is stuck on a lost reference frame
-                // that a bigger buffer alone won't fix — ask the host for a fresh
-                // keyframe over the control channel (it forces an IDR on this). The
-                // 1 s monitor interval naturally throttles repeats.
-                if let Some(session) = session.upgrade()
+                // Throttle keyframe requests to at most once per second.
+                let now = now_ms();
+                if now - last_kf_req.get() >= 1000.0
+                    && let Some(session) = session.upgrade()
                     && let Some(dc) = session.control.borrow().as_ref()
                 {
+                    last_kf_req.set(now);
                     let _ = dc.send_with_u8_array(&rmd_protocol::encode(
                         &rmd_protocol::request_keyframe(),
                     ));
@@ -718,14 +734,12 @@ fn start_latency_control(session: &Rc<Session>, receiver: RtcRtpReceiver) {
             let target_s = buf_ms.get() / 1000.0;
             let delay = (jbd - pjbd) / emitted; // avg playout delay, seconds
             let excess = delay - target_s; // lag beyond our cushion → catch this up
-            // FAST-FORWARD: play faster to drain accumulated lag back toward live —
-            // the further behind, the brisker (screen content tolerates a quick
-            // catch-up). Rate hint helps on browsers that honour it for a MediaStream.
-            let rate = if excess > 0.6 {
+            // FAST-FORWARD: play faster to drain accumulated lag back toward live.
+            let rate = if excess > 0.40 {
                 1.35
-            } else if excess > 0.30 {
+            } else if excess > 0.18 {
                 1.22
-            } else if excess > 0.12 {
+            } else if excess > 0.06 {
                 1.10
             } else {
                 1.0
@@ -733,16 +747,14 @@ fn start_latency_control(session: &Rc<Session>, receiver: RtcRtpReceiver) {
             if (video.playback_rate() - rate).abs() > 0.01 {
                 video.set_playback_rate(rate);
             }
-            // No freeze this second → the cushion isn't needed; shrink it toward the
-            // floor PROPORTIONALLY (fast) so the browser drains the buffer back to
-            // live within a few seconds. A real freeze re-grows it, so a jittery link
-            // just settles at the smallest cushion that stays smooth. This shrink is
-            // the primary catch-up on browsers that ignore playbackRate for a stream.
-            buf_ms.set((FLOOR + (buf_ms.get() - FLOOR) * 0.55).max(FLOOR));
+            // No freeze this tick → shrink cushion quickly back toward the mode floor.
+            let shrunk = (floor + (buf_ms.get() - floor) * 0.50).max(floor);
+            buf_ms.set(shrunk);
+            apply_jitter_target(&receiver, shrunk);
         });
     });
     if let Ok(id) = window
-        .set_interval_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), 1000)
+        .set_interval_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), 500)
     {
         *session.latency_timer.borrow_mut() = Some(id);
     }
@@ -767,10 +779,10 @@ fn apply_jitter_target(receiver: &RtcRtpReceiver, target_ms: f64) {
     );
 }
 
-/// Cumulative `(jitterBufferDelay, jitterBufferEmittedCount)` of the inbound video
-/// track from a `getStats` report. The caller diffs successive samples to get the
-/// recent playout delay. `None` if the report has no inbound video yet.
-fn inbound_video_jitter_totals(report: &JsValue) -> Option<(f64, f64)> {
+/// Cumulative `(jitterBufferDelay, jitterBufferEmittedCount, packetsReceived, freezeCount)`
+/// of the inbound video track from a `getStats` report. The caller diffs successive
+/// samples to distinguish real stalls from an idle static desktop.
+fn inbound_video_jitter_totals(report: &JsValue) -> Option<(f64, f64, f64, f64)> {
     let iter = js_sys::try_iter(report).ok().flatten()?;
     for entry in iter {
         let Ok(entry) = entry else { continue };
@@ -785,7 +797,11 @@ fn inbound_video_jitter_totals(report: &JsValue) -> Option<(f64, f64)> {
         }
         let jbd = field("jitterBufferDelay").and_then(|v| v.as_f64())?;
         let jbe = field("jitterBufferEmittedCount").and_then(|v| v.as_f64())?;
-        return Some((jbd, jbe));
+        let pkts = field("packetsReceived")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let freezes = field("freezeCount").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        return Some((jbd, jbe, pkts, freezes));
     }
     None
 }
@@ -1404,9 +1420,67 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
         }
     };
 
+    // Leading-edge + trailing-flush 60 Hz (16 ms) MouseMove coalescer:
+    // High-polling mice/trackpads fire 120–1000 mousemove/touchmove events/sec,
+    // which floods the ordered SCTP control channel and queues clicks/keys
+    // behind stale cursor positions. First move sends with 0 ms delay; rapid
+    // follow-up moves coalesce to the newest (x, y) and flush on a short timer
+    // or immediately before any click/release.
+    const MOVE_MIN_INTERVAL_MS: f64 = 16.0;
+    let last_move_ms = Rc::new(Cell::new(0.0_f64));
+    let pending_move = Rc::new(Cell::new(None::<(f64, f64)>));
+    let move_timer = Rc::new(Cell::new(None::<i32>));
+    let flush_move: Rc<dyn Fn()> = {
+        let dc = dc.clone();
+        let last_move_ms = last_move_ms.clone();
+        let pending_move = pending_move.clone();
+        let move_timer = move_timer.clone();
+        Rc::new(move || {
+            clear_lp(&move_timer);
+            if let Some((x, y)) = pending_move.take() {
+                last_move_ms.set(now_ms());
+                let _ = dc.send_with_u8_array(&input::mouse_move(x, y));
+            }
+        })
+    };
+    let move_timer_fn: Rc<js_sys::Function> = {
+        let flush_move = flush_move.clone();
+        let move_timer = move_timer.clone();
+        let c = Closure::<dyn FnMut()>::new(move || {
+            move_timer.set(None);
+            flush_move();
+        });
+        let f = c.as_ref().unchecked_ref::<js_sys::Function>().clone();
+        c.forget();
+        Rc::new(f)
+    };
+    let send_move: Rc<dyn Fn(f64, f64)> = {
+        let dc = dc.clone();
+        let last_move_ms = last_move_ms.clone();
+        let pending_move = pending_move.clone();
+        let move_timer = move_timer.clone();
+        let move_timer_fn = move_timer_fn.clone();
+        Rc::new(move |x: f64, y: f64| {
+            let now = now_ms();
+            let elapsed = now - last_move_ms.get();
+            if elapsed >= MOVE_MIN_INTERVAL_MS {
+                clear_lp(&move_timer);
+                pending_move.set(None);
+                last_move_ms.set(now);
+                let _ = dc.send_with_u8_array(&input::mouse_move(x, y));
+            } else {
+                pending_move.set(Some((x, y)));
+                if move_timer.get().is_none() {
+                    let delay = ((MOVE_MIN_INTERVAL_MS - elapsed).ceil() as i32).max(1);
+                    arm_lp(&move_timer, &move_timer_fn, delay);
+                }
+            }
+        })
+    };
+
     // mousemove
     {
-        let dc = dc.clone();
+        let send_move = send_move.clone();
         let rect_norm = rect_norm.clone();
         let last_touch = last_touch.clone();
         let cb = Closure::<dyn FnMut(MouseEvent)>::new(move |ev: MouseEvent| {
@@ -1414,7 +1488,7 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
                 return; // synthesized from a touch — the touch handler owns it
             }
             let (x, y) = rect_norm(&ev);
-            let _ = dc.send_with_u8_array(&input::mouse_move(x, y));
+            send_move(x, y);
         });
         video
             .add_event_listener_with_callback("mousemove", cb.as_ref().unchecked_ref())
@@ -1424,6 +1498,7 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
     // mousedown / mouseup
     for (event, pressed) in [("mousedown", true), ("mouseup", false)] {
         let dc = dc.clone();
+        let flush_move = flush_move.clone();
         let rect_norm = rect_norm.clone();
         let last_touch = last_touch.clone();
         let cb = Closure::<dyn FnMut(MouseEvent)>::new(move |ev: MouseEvent| {
@@ -1431,6 +1506,7 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
                 return;
             }
             ev.prevent_default();
+            flush_move();
             let (x, y) = rect_norm(&ev);
             let btn = input::dom_button_to_proto(ev.button());
             let _ = dc.send_with_u8_array(&input::mouse_button(btn, pressed, x, y));
@@ -1932,6 +2008,7 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
         // pending long-press.
         {
             let dc = dc.clone();
+            let send_move = send_move.clone();
             let norm = norm.clone();
             let rot_delta = rot_delta.clone();
             let moved = moved.clone();
@@ -2035,7 +2112,7 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
                     uy = (uy + (ny - npy) * SENS).clamp(0.0, 1.0);
                     cursor.set((ux, uy));
                     has_pos.set(true);
-                    let _ = dc.send_with_u8_array(&input::mouse_move(ux, uy));
+                    send_move(ux, uy);
                     place_cursor();
                 }
             });
@@ -2051,6 +2128,7 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
         // recorded for double-tap-hold. Cold start: fall back to the tap point.
         {
             let dc = dc.clone();
+            let flush_move = flush_move.clone();
             let norm = norm.clone();
             let moved = moved.clone();
             let start_ms = start_ms.clone();
@@ -2078,6 +2156,7 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
                     return;
                 }
                 // Last finger up.
+                flush_move();
                 finger_down.set(false);
                 clear_lp(&lp_handle);
                 let fingers = max_fingers.get();
