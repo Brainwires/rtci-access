@@ -32,7 +32,16 @@ case "$ARCH" in
 esac
 VERSION="$(resolve_version "${1:-}")"
 BINS=(rmd-host rmd-viewer rmd-rendezvous)   # cargo package names
-# Unix-style command name each package's binary is built + shipped as.
+# Cargo [[bin]] output name produced in target/<triple>/release/.
+cargobin() {
+  case "$1" in
+    rmd-host) echo rtci-accessd ;;
+    rmd-viewer) echo rtci-access ;;
+    rmd-rendezvous) echo rtci-access-rendezvous ;;
+    *) echo "$1" ;;
+  esac
+}
+# Legacy Unix-style CLI alias kept for installer & user script compatibility.
 binname() { case "$1" in rmd-host) echo rmdd ;; rmd-viewer) echo rmd ;; *) echo "$1" ;; esac; }
 
 log "ReachMyDevice Linux release build — version $VERSION, target $TARGET"
@@ -65,16 +74,23 @@ BINDIR="target/$TARGET/release"
 
 # --- 2. Raw binaries -------------------------------------------------------
 for b in "${BINS[@]}"; do
+  cb="$(cargobin "$b")"
   bn="$(binname "$b")"
-  [[ -x "$BINDIR/$bn" ]] || die "missing built binary: $BINDIR/$bn"
-  cp "$BINDIR/$bn" "$DIST_DIR/$bn-linux-$ARCH"
+  [[ -x "$BINDIR/$cb" ]] || die "missing built binary: $BINDIR/$cb"
+  cp "$BINDIR/$cb" "$DIST_DIR/$bn-linux-$ARCH"
+  [[ "$cb" != "$bn" ]] && cp "$BINDIR/$cb" "$DIST_DIR/$cb-linux-$ARCH"
 done
 
 # --- 3. Tarball ------------------------------------------------------------
 STAGE="$(mktemp -d)"
 PKG="rmd-$VERSION-linux-$ARCH"
 mkdir -p "$STAGE/$PKG/bin"
-for b in "${BINS[@]}"; do bn="$(binname "$b")"; install -m 0755 "$BINDIR/$bn" "$STAGE/$PKG/bin/$bn"; done
+for b in "${BINS[@]}"; do
+  cb="$(cargobin "$b")"
+  bn="$(binname "$b")"
+  install -m 0755 "$BINDIR/$cb" "$STAGE/$PKG/bin/$bn"
+  [[ "$cb" != "$bn" ]] && install -m 0755 "$BINDIR/$cb" "$STAGE/$PKG/bin/$cb"
+done
 install -m 0755 deploy/install-host.sh "$STAGE/$PKG/install-host.sh"
 # The licence travels with the binaries (Elastic-2.0: LICENSE + NOTICE); a
 # missing file is a broken release, not a warning (readiness audit 1.12).

@@ -6,7 +6,7 @@ edition = "2024"
 rust-version = "1.92"
 license = "Elastic-2.0"
 description = "RTCI Access browser viewer — WASM, connects over WebRTC and decodes H.264 in the browser."
-repository = "https://github.com/Brainwires/rtci-access"
+repository = "https://github.com/rtci-dev/rtci-access"
 
 # Built with `trunk`, not the native workspace `cargo build` — hence excluded from
 # the root workspace (see root Cargo.toml `exclude`). cdylib for wasm-bindgen.
