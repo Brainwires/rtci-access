@@ -244,6 +244,19 @@ pub fn config_dir() -> PathBuf {
     {
         return PathBuf::from(xdg).join("rmd");
     }
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA")
+            && !appdata.is_empty()
+        {
+            return PathBuf::from(appdata).join("rmd");
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE")
+            && !profile.is_empty()
+        {
+            return PathBuf::from(profile).join(".config").join("rmd");
+        }
+    }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join(".config").join("rmd")
 }

@@ -26,7 +26,7 @@ rust-version = "1.89"
 # stays free, but offering the software as a hosted/managed service is not
 # permitted (see LICENSE + NOTICE). Prior releases remain MIT/Apache.
 license = "Elastic-2.0"
-repository = "https://github.com/Brainwires/rtci-access"
+repository = "https://github.com/rtci-dev/rtci-access"
 authors = ["Brainwires"]
 
 # Shared dependency versions. Individual crates opt in via `foo.workspace = true`.

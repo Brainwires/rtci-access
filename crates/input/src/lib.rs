@@ -19,6 +19,8 @@ pub mod linux;
 pub mod mac;
 #[cfg(target_os = "linux")]
 pub mod uinput;
+#[cfg(target_os = "windows")]
+pub mod windows;
 #[cfg(target_os = "linux")]
 pub mod x11_session;
 
@@ -150,7 +152,13 @@ pub fn new_injector(monitor_rect: Option<MonitorRect>) -> anyhow::Result<Box<dyn
             }
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        let rect = MonitorRect::from_env().or(monitor_rect);
+        tracing::info!("input backend: Win32 SendInput");
+        Ok(Box::new(windows::WindowsInjector::new(rect)))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = monitor_rect;
         Err(InputError::Unsupported.into())
