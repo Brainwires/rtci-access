@@ -45,7 +45,9 @@ case "$ARCH" in
 esac
 VERSION="$(resolve_version "${1:-}")"
 BINS=(rmd-host rmd-viewer)   # cargo package names
-# Unix-style command name each package's binary is built + shipped as.
+# Cargo [[bin]] output name produced in target/<triple>/release/.
+cargobin() { case "$1" in rmd-host) echo rtci-accessd ;; rmd-viewer) echo rtci-access ;; *) echo "$1" ;; esac; }
+# Legacy Unix-style CLI alias kept for installer & user script compatibility.
 binname() { case "$1" in rmd-host) echo rmdd ;; rmd-viewer) echo rmd ;; *) echo "$1" ;; esac; }
 
 log "ReachMyDevice macOS release build — version $VERSION, target $TARGET"
@@ -84,22 +86,29 @@ apple_sign() {
 }
 if [[ -n "$CODESIGN_ID" ]]; then
   log "Signing with: $CODESIGN_ID"
-  apple_sign "$BINDIR/rmdd" dev.reachmy.rmdd "$REL_DIR/rmdd.entitlements"
-  apple_sign "$BINDIR/rmd" dev.reachmy.rmd
+  apple_sign "$BINDIR/rtci-accessd" dev.reachmy.rmdd "$REL_DIR/rmdd.entitlements"
+  apple_sign "$BINDIR/rtci-access" dev.reachmy.rmd
 fi
 
 # --- 2. Raw binaries -------------------------------------------------------
 for b in "${BINS[@]}"; do
+  cb="$(cargobin "$b")"
   bn="$(binname "$b")"
-  [[ -x "$BINDIR/$bn" ]] || die "missing built binary: $BINDIR/$bn"
-  cp "$BINDIR/$bn" "$DIST_DIR/$bn-macos-$ARCH"
+  [[ -x "$BINDIR/$cb" ]] || die "missing built binary: $BINDIR/$cb"
+  cp "$BINDIR/$cb" "$DIST_DIR/$bn-macos-$ARCH"
+  [[ "$cb" != "$bn" ]] && cp "$BINDIR/$cb" "$DIST_DIR/$cb-macos-$ARCH"
 done
 
 # --- 3. Tarball ------------------------------------------------------------
 STAGE="$(mktemp -d)"
 PKG="rmd-$VERSION-macos-$ARCH"
 mkdir -p "$STAGE/$PKG/bin"
-for b in "${BINS[@]}"; do bn="$(binname "$b")"; install -m 0755 "$BINDIR/$bn" "$STAGE/$PKG/bin/$bn"; done
+for b in "${BINS[@]}"; do
+  cb="$(cargobin "$b")"
+  bn="$(binname "$b")"
+  install -m 0755 "$BINDIR/$cb" "$STAGE/$PKG/bin/$bn"
+  [[ "$cb" != "$bn" ]] && install -m 0755 "$BINDIR/$cb" "$STAGE/$PKG/bin/$cb"
+done
 install -m 0755 deploy/install-host.sh "$STAGE/$PKG/install-host.sh"
 # The licence travels with the binaries (Elastic-2.0: LICENSE + NOTICE); a
 # missing file is a broken release, not a warning (readiness audit 1.12).
@@ -115,7 +124,7 @@ log "Tarball: $PKG.tar.gz"
 APPNAME="ReachMyDevice Viewer"
 APPDIR="$(mktemp -d)/$APPNAME.app"
 mkdir -p "$APPDIR/Contents/MacOS" "$APPDIR/Contents/Resources"
-install -m 0755 "$BINDIR/rmd" "$APPDIR/Contents/MacOS/rmd"
+install -m 0755 "$BINDIR/rtci-access" "$APPDIR/Contents/MacOS/rmd"
 
 ICON_TAG=""
 if [[ -f "$REL_DIR/assets/ReachMyDevice.icns" ]]; then
@@ -163,8 +172,8 @@ if [[ -n "$CODESIGN_ID" && -n "${RMD_NOTARY_PROFILE:-}" ]]; then
   xcrun stapler staple "$DMG" || die "stapling the .dmg failed"
   # A bare binary cannot be stapled; notarizing it lets Gatekeeper's online check pass.
   NZIP="$(mktemp -d)/rmd-binaries.zip"
-  ditto -c -k --keepParent "$BINDIR/rmdd" "$NZIP"
-  ditto -c -k "$BINDIR/rmd" "$NZIP.rmd.zip"
+  ditto -c -k --keepParent "$BINDIR/rtci-accessd" "$NZIP"
+  ditto -c -k "$BINDIR/rtci-access" "$NZIP.rmd.zip"
   xcrun notarytool submit "$NZIP" --keychain-profile "$RMD_NOTARY_PROFILE" --wait \
     || die "notarization of rmdd failed"
   xcrun notarytool submit "$NZIP.rmd.zip" --keychain-profile "$RMD_NOTARY_PROFILE" --wait \

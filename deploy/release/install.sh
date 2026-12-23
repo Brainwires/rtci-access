@@ -295,11 +295,13 @@ $out" ;;
   tar xzf "$TARBALL"
   SRC="rmd-$VER-$SLUG/bin"; [ -d "$SRC" ] || die "unexpected archive layout"
   mkdir -p "$BINDIR"
-  # Install under the Unix names; accept both new (rmdd/rmd) and pre-rename layouts.
-  if   [ -f "$SRC/rmdd" ];     then install -m 0755 "$SRC/rmdd" "$BINDIR/rmdd"; installed="$installed rmdd"
-  elif [ -f "$SRC/rmd-host" ]; then install -m 0755 "$SRC/rmd-host" "$BINDIR/rmdd"; installed="$installed rmdd"; fi
-  if   [ -f "$SRC/rmd" ];        then install -m 0755 "$SRC/rmd" "$BINDIR/rmd"; installed="$installed rmd"
-  elif [ -f "$SRC/rmd-viewer" ]; then install -m 0755 "$SRC/rmd-viewer" "$BINDIR/rmd"; installed="$installed rmd"; fi
+  # Install under the Unix names; accept rtci-accessd/rtci-access, rmdd/rmd, and pre-rename layouts.
+  if   [ -f "$SRC/rmdd" ];         then install -m 0755 "$SRC/rmdd" "$BINDIR/rmdd"; installed="$installed rmdd"
+  elif [ -f "$SRC/rtci-accessd" ]; then install -m 0755 "$SRC/rtci-accessd" "$BINDIR/rmdd"; installed="$installed rmdd"
+  elif [ -f "$SRC/rmd-host" ];     then install -m 0755 "$SRC/rmd-host" "$BINDIR/rmdd"; installed="$installed rmdd"; fi
+  if   [ -f "$SRC/rmd" ];          then install -m 0755 "$SRC/rmd" "$BINDIR/rmd"; installed="$installed rmd"
+  elif [ -f "$SRC/rtci-access" ];  then install -m 0755 "$SRC/rtci-access" "$BINDIR/rmd"; installed="$installed rmd"
+  elif [ -f "$SRC/rmd-viewer" ];   then install -m 0755 "$SRC/rmd-viewer" "$BINDIR/rmd"; installed="$installed rmd"; fi
   say "Installed:$installed -> $BINDIR"
 }
 
@@ -348,8 +350,10 @@ install_source() {
   say "Building rmdd + rmd from source (release) — this takes a few minutes…"
   ( cd "$SRCDIR" && cargo build --release --locked -p rmd-host -p rmd-viewer ) || die "cargo build failed"
   mkdir -p "$BINDIR"
-  install -m 0755 "$SRCDIR/target/release/rmdd" "$BINDIR/rmdd"
-  install -m 0755 "$SRCDIR/target/release/rmd"  "$BINDIR/rmd"
+  if   [ -f "$SRCDIR/target/release/rtci-accessd" ]; then install -m 0755 "$SRCDIR/target/release/rtci-accessd" "$BINDIR/rmdd"
+  else install -m 0755 "$SRCDIR/target/release/rmdd" "$BINDIR/rmdd"; fi
+  if   [ -f "$SRCDIR/target/release/rtci-access" ];  then install -m 0755 "$SRCDIR/target/release/rtci-access" "$BINDIR/rmd"
+  else install -m 0755 "$SRCDIR/target/release/rmd"  "$BINDIR/rmd"; fi
   installed="rmdd rmd"
   say "Installed: rmdd rmd -> $BINDIR"
 }

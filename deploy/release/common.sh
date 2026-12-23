@@ -13,7 +13,7 @@ REL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$REL_DIR/../.." && pwd)"
 DIST_DIR="$REPO_ROOT/dist"
 
-GH_REPO="${RMD_GH_REPO:-Brainwires/reachmydevice}"
+GH_REPO="${RMD_GH_REPO:-rtci-dev/rtci-access}"
 
 # Where the minisign secret key lives on a build machine (kept out of the repo).
 # Override with RMD_MINISIGN_KEY. The matching public key is committed at
