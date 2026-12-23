@@ -275,23 +275,32 @@ jobs:
             cargo fuzz run "$t" -- -max_total_time=60 -rss_limit_mb=4096
           done
 
-  # Windows: Phase 3 target. Build the portable, non-GUI crates only for now.
-  # Non-blocking and never failed in 70 runs, so it runs where it gates a release:
-  # main, tags and manual dispatch.
+  # Windows: native x86_64 host (DXGI Desktop Duplication + GDI fallback,
+  # Win32 SendInput, MediaFoundation/OpenH264, Windows Credential Manager).
   build-windows:
-    name: build (Windows) [Phase 3]
-    if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    name: build & test (Windows)
+    if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/development' }}
     runs-on: windows-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       # No protoc needed (protox is pure Rust). nasm for rav1e/rav1d AV1 SIMD.
       - name: Install nasm
         run: choco install nasm -y
-      - name: Build portable crates
+      - name: Clippy (Windows host + portable crates)
         run: >
-          cargo build
-          -p rmd-protocol -p rmd-rendezvous
-          -p rmd-signal-dev
+          cargo clippy
+          -p rmd-protocol -p rmd-transport
+          -p rmd-input -p rmd-session
+          -p rmd-host -p rmd-rendezvous -p rmd-signal-dev
+          --all-targets -- -D warnings
+      - name: Build Windows host (rtci-accessd.exe)
+        run: cargo build --release --bin rtci-accessd
+      - name: Test (Windows host + input + portable crates)
+        timeout-minutes: 20
+        run: >
+          cargo test
+          -p rmd-protocol -p rmd-input -p rmd-host -p rmd-rendezvous

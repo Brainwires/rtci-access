@@ -11,6 +11,8 @@ use crate::clipboard::ClipboardSync;
 use crate::codec;
 use crate::filexfer::{FileEvent, FileTransferConfig, FileTransfers};
 use crate::signal::Signaling;
+#[cfg(target_os = "windows")]
+use crate::win_capture as platform_capture;
 use bytes::Bytes;
 use rmd_input as input;
 use rmd_protocol as proto;
@@ -19,6 +21,8 @@ use rmd_transport::{
     IceServer, Transport, TransportConfig, TransportEvent, TransportRole, TransportSender,
 };
 use rtci_capture as capture;
+#[cfg(not(target_os = "windows"))]
+use rtci_capture as platform_capture;
 use std::sync::Arc;
 use std::sync::Mutex;
 #[cfg(feature = "audio")]
@@ -945,7 +949,7 @@ impl VideoPlane for LocalVideoPlane {
         self.ctl.force_keyframe.store(true, Ordering::Relaxed);
     }
     fn monitor_rect(&self) -> Option<input::MonitorRect> {
-        capture::primary_monitor_rect().map(|r| input::MonitorRect {
+        platform_capture::primary_monitor_rect().map(|r| input::MonitorRect {
             ox: r.ox,
             oy: r.oy,
             mw: r.mw,
@@ -1009,7 +1013,7 @@ impl CaptureController {
         force_keyframe: Arc<AtomicBool>,
         identity: Option<Arc<crate::identity::DeviceIdentity>>,
     ) -> anyhow::Result<Self> {
-        let displays = capture::list_displays().unwrap_or_default();
+        let displays = platform_capture::list_displays().unwrap_or_default();
         Ok(Self {
             config,
             resolution_cap: None,
@@ -1057,7 +1061,7 @@ impl CaptureController {
         if self.handle.is_none() || (prev.width == next.width && prev.height == next.height) {
             return;
         }
-        match capture::start_capture(next.clone(), self.current, self.frame_tx.clone()) {
+        match platform_capture::start_capture(next.clone(), self.current, self.frame_tx.clone()) {
             Ok(handle) => {
                 let token = handle.restore_token();
                 self.handle = Some(handle);
@@ -1125,7 +1129,11 @@ impl CaptureController {
         if self.handle.is_some() {
             return;
         }
-        match capture::start_capture(self.fitted_config(), self.current, self.frame_tx.clone()) {
+        match platform_capture::start_capture(
+            self.fitted_config(),
+            self.current,
+            self.frame_tx.clone(),
+        ) {
             Ok(h) => {
                 let token = h.restore_token();
                 self.handle = Some(h);
@@ -1177,7 +1185,11 @@ impl CaptureController {
         if self.handle.is_none() {
             return; // not capturing yet — the next resume() picks up the new config
         }
-        match capture::start_capture(self.fitted_config(), self.current, self.frame_tx.clone()) {
+        match platform_capture::start_capture(
+            self.fitted_config(),
+            self.current,
+            self.frame_tx.clone(),
+        ) {
             Ok(handle) => {
                 let token = handle.restore_token();
                 self.handle = Some(handle); // dropping the old session stops it
@@ -1205,7 +1217,7 @@ impl CaptureController {
         if self.handle.is_none() {
             return;
         }
-        match capture::start_capture(self.fitted_config(), idx, self.frame_tx.clone()) {
+        match platform_capture::start_capture(self.fitted_config(), idx, self.frame_tx.clone()) {
             Ok(handle) => {
                 let token = handle.restore_token();
                 self.handle = Some(handle); // dropping the old session stops it

@@ -5624,6 +5624,7 @@ dependencies = [
  "rmd-protocol",
  "thiserror 2.0.18",
  "tracing",
+ "windows-sys 0.61.2",
  "x11rb",
 ]
 
@@ -5725,6 +5726,7 @@ dependencies = [
  "tracing",
  "ureq",
  "webpki-roots 0.26.11",
+ "windows 0.62.2",
  "yuv",
  "zeroize",
 ]

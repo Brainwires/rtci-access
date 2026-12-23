@@ -24,6 +24,13 @@ core-foundation = "0.10"
 x11rb = { version = "0.13", features = ["xtest"] }
 evdev = "0.12"
 
+# Windows input injection via Win32 SendInput.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [[example]]
 name = "input_smoke"
 path = "examples/input_smoke.rs"

@@ -27,7 +27,7 @@
 
 set -eu
 
-GH_REPO="${RMD_GH_REPO:-Brainwires/reachmydevice}"
+GH_REPO="${RMD_GH_REPO:-rtci-dev/rtci-access}"
 PREFIX="${RMD_PREFIX:-$HOME/.local}"
 BINDIR="$PREFIX/bin"
 

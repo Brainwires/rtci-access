@@ -29,6 +29,8 @@ pub mod signal;
 pub mod tls;
 pub mod viewer;
 pub mod viewport;
+#[cfg(target_os = "windows")]
+pub mod win_capture;
 
 pub use account::{AccountClient, BoundDevice, DeviceInfo};
 pub use filexfer::{FileEvent, FileTransferConfig};

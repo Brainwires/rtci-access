@@ -45,6 +45,7 @@ fn rmdd_path() -> anyhow::Result<std::path::PathBuf> {
     std::env::current_exe().context("resolve the rmdd binary path")
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn home() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
 }
@@ -442,9 +443,140 @@ mod imp {
 }
 
 // ===========================================================================
+// Windows — per-user Task Scheduler auto-start (`schtasks`)
+// ===========================================================================
+#[cfg(target_os = "windows")]
+mod imp {
+    use anyhow::Context;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    const TASK_NAME: &str = "ReachMyDeviceHost";
+
+    fn log_path() -> PathBuf {
+        let base = std::env::var("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        base.join("ReachMyDevice").join("rmdd.log")
+    }
+
+    fn launcher_cmd_path() -> PathBuf {
+        let base = std::env::var("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        base.join("ReachMyDevice").join("run-rmdd.cmd")
+    }
+
+    fn write_launcher() -> anyhow::Result<PathBuf> {
+        let exe = super::rmdd_path()?;
+        let log = log_path();
+        let cmd = launcher_cmd_path();
+        if let Some(parent) = log.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Redirect stdout + stderr into rmdd.log so `rmdd log` works cleanly.
+        let script = format!(
+            "@echo off\r\n\"{}\" >> \"{}\" 2>&1\r\n",
+            exe.display(),
+            log.display()
+        );
+        std::fs::write(&cmd, script).context("write launcher script")?;
+        Ok(cmd)
+    }
+
+    pub fn enable(on: bool) -> anyhow::Result<()> {
+        if on {
+            let cmd = write_launcher()?;
+            let tr = format!("cmd.exe /c \"{}\"", cmd.display());
+            let status = Command::new("schtasks")
+                .args([
+                    "/Create", "/TN", TASK_NAME, "/SC", "ONLOGON", "/TR", &tr, "/F",
+                ])
+                .status()
+                .context("run schtasks /Create")?;
+            anyhow::ensure!(status.success(), "schtasks /Create failed");
+            println!("enabled Windows logon task `{TASK_NAME}`");
+            start()?;
+        } else {
+            let _ = stop();
+            let status = Command::new("schtasks")
+                .args(["/Delete", "/TN", TASK_NAME, "/F"])
+                .status()
+                .context("run schtasks /Delete")?;
+            if status.success() {
+                println!("disabled Windows logon task `{TASK_NAME}`");
+            } else {
+                println!("task `{TASK_NAME}` was not installed");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn start() -> anyhow::Result<()> {
+        let status = Command::new("schtasks")
+            .args(["/Run", "/TN", TASK_NAME])
+            .status()
+            .context("run schtasks /Run")?;
+        anyhow::ensure!(
+            status.success(),
+            "failed to start `{TASK_NAME}` (run `rmdd enable` first)"
+        );
+        println!("started `{TASK_NAME}` (logs: {})", log_path().display());
+        Ok(())
+    }
+
+    pub fn stop() -> anyhow::Result<()> {
+        let _ = Command::new("schtasks")
+            .args(["/End", "/TN", TASK_NAME])
+            .status();
+        // Also stop any running rtci-accessd / rmdd host process cleanly.
+        for image in ["rtci-accessd.exe", "rmdd.exe"] {
+            let _ = Command::new("taskkill").args(["/IM", image, "/F"]).output();
+        }
+        println!("stopped `{TASK_NAME}`");
+        Ok(())
+    }
+
+    pub fn restart() -> anyhow::Result<()> {
+        let _ = stop();
+        start()
+    }
+
+    pub fn status() -> anyhow::Result<()> {
+        let out = Command::new("schtasks")
+            .args(["/Query", "/TN", TASK_NAME, "/V", "/FO", "LIST"])
+            .output()
+            .context("run schtasks /Query")?;
+        if !out.status.success() {
+            println!("task `{TASK_NAME}` is not enabled (run `rmdd enable`)");
+            return Ok(());
+        }
+        print!("{}", String::from_utf8_lossy(&out.stdout));
+        Ok(())
+    }
+
+    pub fn log(follow: bool) -> anyhow::Result<()> {
+        let log = log_path();
+        if !log.exists() {
+            anyhow::bail!("no log file yet at {}", log.display());
+        }
+        let ps_cmd = if follow {
+            format!("Get-Content -Path '{}' -Tail 100 -Wait", log.display())
+        } else {
+            format!("Get-Content -Path '{}' -Tail 200", log.display())
+        };
+        Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ps_cmd])
+            .status()
+            .context("read log via PowerShell")?;
+        Ok(())
+    }
+}
+
+// ===========================================================================
 // Other platforms — not yet supported
 // ===========================================================================
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 mod imp {
     pub fn enable(_on: bool) -> anyhow::Result<()> {
         anyhow::bail!(

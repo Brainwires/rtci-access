@@ -403,8 +403,56 @@ mod tty {
         }
     }
 
-    /// Windows has no `/dev/tty`: read from stdin, only when it is a console
-    /// (never a pipe or a file). The console echoes what is typed.
+    /// Windows console echo suppression guard (`SetConsoleMode`).
+    #[cfg(windows)]
+    struct WinEchoOff {
+        handle: *mut std::ffi::c_void,
+        saved: u32,
+    }
+
+    #[cfg(windows)]
+    impl WinEchoOff {
+        fn new() -> Option<Self> {
+            const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+            const ENABLE_ECHO_INPUT: u32 = 0x0004;
+            unsafe extern "system" {
+                fn GetStdHandle(n_std_handle: u32) -> *mut std::ffi::c_void;
+                fn GetConsoleMode(h_console: *mut std::ffi::c_void, lp_mode: *mut u32) -> i32;
+                fn SetConsoleMode(h_console: *mut std::ffi::c_void, dw_mode: u32) -> i32;
+            }
+            // SAFETY: Win32 console handle & mode queries on standard input.
+            unsafe {
+                let handle = GetStdHandle(STD_INPUT_HANDLE);
+                if handle.is_null() || handle as isize == -1 {
+                    return None;
+                }
+                let mut saved = 0u32;
+                if GetConsoleMode(handle, &mut saved) == 0 {
+                    return None;
+                }
+                if SetConsoleMode(handle, saved & !ENABLE_ECHO_INPUT) == 0 {
+                    return None;
+                }
+                Some(Self { handle, saved })
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for WinEchoOff {
+        fn drop(&mut self) {
+            unsafe extern "system" {
+                fn SetConsoleMode(h_console: *mut std::ffi::c_void, dw_mode: u32) -> i32;
+            }
+            // SAFETY: restores the console mode captured in `new`.
+            unsafe {
+                SetConsoleMode(self.handle, self.saved);
+            }
+        }
+    }
+
+    /// Non-Unix console prompt. On Windows, disables console echo while typing
+    /// hidden secrets (`SetConsoleMode`) and restores it on drop.
     #[cfg(not(unix))]
     pub(super) fn prompt(prompt: &str, hidden: bool) -> anyhow::Result<Zeroizing<String>> {
         use std::io::{BufRead, IsTerminal, Write};
@@ -413,6 +461,17 @@ mod tty {
             "`rmdd register` asks for the account username and password on a console, and \
              stdin is not one"
         );
+        #[cfg(windows)]
+        let _echo_guard = if hidden {
+            let g = WinEchoOff::new();
+            if g.is_none() {
+                eprintln!("(note: could not hide console echo)");
+            }
+            g
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
         if hidden {
             eprintln!("(note: the console shows what you type here)");
         }
@@ -420,6 +479,9 @@ mod tty {
         std::io::stderr().flush().ok();
         let mut line = Zeroizing::new(String::new());
         std::io::stdin().lock().read_line(&mut line)?;
+        if hidden {
+            eprintln!();
+        }
         let len = line.trim_end_matches(['\r', '\n']).len();
         line.truncate(len);
         Ok(line)

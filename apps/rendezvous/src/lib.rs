@@ -99,8 +99,9 @@ pub fn router_with(state: AppState, extra: Router) -> Router {
         // straight to `/app/`.
         .route("/", get(root))
         .route("/health", get(health))
-        // The `curl -fsSL <origin>/install.sh | sh` one-liner.
+        // The `curl -fsSL <origin>/install.sh | sh` and `irm <origin>/install.ps1 | iex` one-liners.
         .route("/install.sh", get(install_script))
+        .route("/install.ps1", get(install_ps1_script))
         .route("/api/register", post(api::register_user))
         // Password sign-in → opaque session token (parallels passkey login), so the
         // console holds a session bearer no matter how the user signed in.
@@ -291,6 +292,15 @@ async fn install_script() -> impl IntoResponse {
         [(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")],
         body,
     )
+}
+
+/// Serve the Windows PowerShell installer (`irm <origin>/install.ps1 | iex`).
+async fn install_ps1_script() -> impl IntoResponse {
+    let body = std::env::var("RMD_INSTALL_PS1")
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_else(|| include_str!("../../../deploy/release/install.ps1").to_string());
+    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body)
 }
 
 /// Placeholder when the web-viewer bundle wasn't built into this deployment.
