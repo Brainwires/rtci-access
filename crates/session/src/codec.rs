@@ -60,10 +60,11 @@ pub enum VideoCodec {
     #[default]
     H264,
     Av1,
+    H265,
 }
 
 impl VideoCodec {
-    /// Whether this codec can be decoded natively (H.264 yes; AV1 is browser-only).
+    /// Whether this codec can be decoded natively (H.264 yes; AV1 & H.265 are browser-decoded).
     pub fn is_natively_decodable(self) -> bool {
         matches!(self, VideoCodec::H264)
     }
@@ -73,8 +74,25 @@ impl VideoCodec {
         match self {
             VideoCodec::H264 => "h264",
             VideoCodec::Av1 => "av1",
+            VideoCodec::H265 => "h265",
         }
     }
+}
+
+/// Probe whether this host has a working hardware HEVC (H.265) encoder
+/// (VideoToolbox on macOS, MediaFoundation on Windows, VA-API/NVENC on Linux).
+pub fn has_hardware_hevc() -> bool {
+    HevcScreenEncoder::build(
+        &EncoderConfig {
+            width: 320,
+            height: 240,
+            fps: 60,
+            bitrate_bps: 2_000_000,
+            high_profile: true,
+        },
+        rmd_protocol::QualityMode::Balanced,
+    )
+    .is_ok()
 }
 
 /// Encoder settings.
@@ -173,6 +191,7 @@ pub trait Decoder {
 pub fn new_encoder(codec: VideoCodec, config: EncoderConfig) -> anyhow::Result<Box<dyn Encoder>> {
     match codec {
         VideoCodec::H264 => Ok(Box::new(H264ScreenEncoder::new(config)?)),
+        VideoCodec::H265 => Ok(Box::new(HevcScreenEncoder::new(config)?)),
         #[cfg(feature = "av1")]
         VideoCodec::Av1 => Ok(Box::new(Av1ScreenEncoder::new(config)?)),
         #[cfg(not(feature = "av1"))]
@@ -186,6 +205,7 @@ pub fn new_encoder(codec: VideoCodec, config: EncoderConfig) -> anyhow::Result<B
 pub fn new_decoder(codec: VideoCodec) -> anyhow::Result<Box<dyn Decoder>> {
     match codec {
         VideoCodec::H264 => Ok(Box::new(HardenedH264Decoder::new()?)),
+        VideoCodec::H265 => anyhow::bail!("H.265 decode is browser-only; native viewers use H.264"),
         VideoCodec::Av1 => anyhow::bail!("AV1 decode is browser-only; native viewers use H.264"),
     }
 }
@@ -573,6 +593,225 @@ impl Encoder for H264ScreenEncoder {
 
     fn set_h264_high_profile(&mut self, high: bool) {
         self.pending_high_profile = high;
+    }
+
+    fn set_quality_mode(&mut self, mode: rmd_protocol::QualityMode) {
+        self.pending_quality_mode = mode;
+    }
+
+    fn set_target_fps(&mut self, fps: u32) {
+        self.pending_fps = fps.max(1);
+    }
+}
+
+enum HevcEncBackend {
+    #[cfg(target_os = "macos")]
+    VideoToolboxBgra(VideoToolboxEncoder),
+    Hardware(Box<dyn rtci_video::encoder::VideoEncoder>),
+}
+
+struct HevcScreenEncoder {
+    backend: HevcEncBackend,
+    cfg: EncoderConfig,
+    quality_mode: rmd_protocol::QualityMode,
+    pending_bitrate_bps: u32,
+    pending_fps: u32,
+    pending_quality_mode: rmd_protocol::QualityMode,
+    last_rebuild: Instant,
+    y_buf: Vec<u8>,
+    u_buf: Vec<u8>,
+    v_buf: Vec<u8>,
+}
+
+impl HevcScreenEncoder {
+    fn build(
+        cfg: &EncoderConfig,
+        quality_mode: rmd_protocol::QualityMode,
+    ) -> anyhow::Result<HevcEncBackend> {
+        #[cfg(target_os = "macos")]
+        {
+            let max_qp = vt_max_frame_qp(quality_mode);
+            let prioritize_speed = !matches!(quality_mode, rmd_protocol::QualityMode::Crisp);
+            let mut vt_cfg = VideoToolboxEncoderConfig::new(
+                VideoToolboxCodec::Hevc,
+                cfg.width,
+                cfg.height,
+                cfg.fps,
+                cfg.bitrate_bps,
+            )
+            .with_input_format(VideoToolboxInputFormat::Bgra)
+            .with_prioritize_encoding_speed_over_quality(prioritize_speed);
+            if let Some(qp) = max_qp {
+                vt_cfg = vt_cfg.with_max_frame_qp(qp);
+            }
+            match VideoToolboxEncoder::with_config(vt_cfg) {
+                Ok(enc) => {
+                    tracing::info!(
+                        backend = enc.implementation_name(),
+                        width = cfg.width,
+                        height = cfg.height,
+                        fps = cfg.fps,
+                        bitrate_bps = cfg.bitrate_bps,
+                        quality_mode = ?quality_mode,
+                        max_frame_qp = ?max_qp,
+                        prioritize_speed,
+                        "H.265 (HEVC) encoder initialized (direct BGRA hardware path)"
+                    );
+                    return Ok(HevcEncBackend::VideoToolboxBgra(enc));
+                }
+                Err(e) => {
+                    tracing::warn!("VideoToolbox HEVC BGRA init failed ({e}); trying fallback");
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = quality_mode;
+
+        let (hw_kind, enc) = open_hardware_encoder(
+            HwCodec::Hevc,
+            cfg.width,
+            cfg.height,
+            cfg.fps,
+            cfg.bitrate_bps,
+        )
+        .map_err(|e| anyhow::anyhow!("no hardware H.265 (HEVC) encoder available: {e}"))?;
+        tracing::info!(
+            backend = enc.implementation_name(),
+            hw = ?hw_kind,
+            width = cfg.width,
+            height = cfg.height,
+            fps = cfg.fps,
+            bitrate_bps = cfg.bitrate_bps,
+            "H.265 (HEVC) hardware encoder initialized"
+        );
+        Ok(HevcEncBackend::Hardware(enc))
+    }
+
+    fn new(cfg: EncoderConfig) -> anyhow::Result<Self> {
+        let quality_mode = rmd_protocol::QualityMode::Balanced;
+        Ok(Self {
+            backend: Self::build(&cfg, quality_mode)?,
+            quality_mode,
+            pending_bitrate_bps: cfg.bitrate_bps,
+            pending_fps: cfg.fps,
+            pending_quality_mode: quality_mode,
+            cfg,
+            last_rebuild: Instant::now(),
+            y_buf: Vec::new(),
+            u_buf: Vec::new(),
+            v_buf: Vec::new(),
+        })
+    }
+
+    fn maybe_reconfigure(&mut self) {
+        if self.pending_bitrate_bps == self.cfg.bitrate_bps {
+            return;
+        }
+        let cur = self.cfg.bitrate_bps.max(1) as f32;
+        let delta = (self.pending_bitrate_bps as f32 - cur).abs() / cur;
+        let lowering = self.pending_bitrate_bps < self.cfg.bitrate_bps;
+        if delta > HW_BITRATE_UPDATE_THRESHOLD
+            && (lowering || self.last_rebuild.elapsed() >= HW_BITRATE_MIN_INTERVAL)
+        {
+            self.cfg.bitrate_bps = self.pending_bitrate_bps;
+            match &mut self.backend {
+                #[cfg(target_os = "macos")]
+                HevcEncBackend::VideoToolboxBgra(e) => e.set_bitrate(self.cfg.bitrate_bps),
+                HevcEncBackend::Hardware(e) => e.set_bitrate(self.cfg.bitrate_bps),
+            }
+            self.last_rebuild = Instant::now();
+        }
+    }
+}
+
+impl Encoder for HevcScreenEncoder {
+    fn encode(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+        capture_ts_micros: u64,
+        mut force_keyframe: bool,
+    ) -> anyhow::Result<Option<EncodedFrame>> {
+        let dims_changed = width != self.cfg.width || height != self.cfg.height;
+        let fps_changed = self.pending_fps != self.cfg.fps;
+        let mode_changed = self.pending_quality_mode != self.quality_mode;
+        #[cfg(target_os = "macos")]
+        let needs_vt_rebuild = (mode_changed || fps_changed)
+            && matches!(self.backend, HevcEncBackend::VideoToolboxBgra(_));
+        #[cfg(not(target_os = "macos"))]
+        let needs_vt_rebuild = false;
+
+        if dims_changed || needs_vt_rebuild {
+            self.cfg.width = width;
+            self.cfg.height = height;
+            self.cfg.fps = self.pending_fps;
+            self.cfg.bitrate_bps = self.pending_bitrate_bps;
+            self.quality_mode = self.pending_quality_mode;
+            self.backend = Self::build(&self.cfg, self.quality_mode)?;
+            self.last_rebuild = Instant::now();
+            force_keyframe = true;
+        } else {
+            if fps_changed {
+                self.cfg.fps = self.pending_fps;
+            }
+            if mode_changed {
+                self.quality_mode = self.pending_quality_mode;
+            }
+        }
+        self.maybe_reconfigure();
+
+        #[cfg(target_os = "macos")]
+        if let HevcEncBackend::VideoToolboxBgra(enc) = &mut self.backend {
+            return match enc.encode_bgra(bgra, stride as usize, force_keyframe) {
+                Ok(Some(encoded)) if !encoded.data.is_empty() => Ok(Some(EncodedFrame {
+                    data: Bytes::from(encoded.data),
+                    is_keyframe: encoded.keyframe,
+                    capture_ts_micros,
+                })),
+                Ok(_) => Ok(None),
+                Err(e) => Err(anyhow::anyhow!("hevc videotoolbox encode: {e}")),
+            };
+        }
+
+        let (y_stride, uv_stride) = bgra_to_i420_buf(
+            bgra,
+            width,
+            height,
+            stride,
+            &mut self.y_buf,
+            &mut self.u_buf,
+            &mut self.v_buf,
+        )?;
+        let pic = I420 {
+            width,
+            height,
+            y: &self.y_buf,
+            u: &self.u_buf,
+            v: &self.v_buf,
+            y_stride,
+            uv_stride,
+        };
+        let encoded = match &mut self.backend {
+            #[cfg(target_os = "macos")]
+            HevcEncBackend::VideoToolboxBgra(enc) => enc.encode(&pic, force_keyframe),
+            HevcEncBackend::Hardware(enc) => enc.encode(&pic, force_keyframe),
+        }
+        .map_err(|e| anyhow::anyhow!("hevc hardware encode: {e}"))?;
+
+        match encoded {
+            Some(encoded) if !encoded.data.is_empty() => Ok(Some(EncodedFrame {
+                data: Bytes::from(encoded.data),
+                is_keyframe: encoded.keyframe,
+                capture_ts_micros,
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    fn set_target_bitrate(&mut self, bps: u32) {
+        self.pending_bitrate_bps = bps;
     }
 
     fn set_quality_mode(&mut self, mode: rmd_protocol::QualityMode) {
@@ -1131,5 +1370,50 @@ mod tests {
             .expect("decode baseline")
             .expect("decoded baseline frame");
         assert_eq!((frame.width, frame.height), (w, h));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_hevc_120fps_encode_produces_annexb_keyframe() {
+        assert!(
+            has_hardware_hevc(),
+            "macOS Apple Silicon should expose VideoToolbox HEVC"
+        );
+        let (w, h) = (320u32, 180u32);
+        let stride = w * 4;
+        let mut bgra = vec![0u8; (stride * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * stride) + x * 4) as usize;
+                bgra[i] = ((x * 3) % 256) as u8;
+                bgra[i + 1] = ((y * 5) % 256) as u8;
+                bgra[i + 2] = ((x ^ y) % 256) as u8;
+                bgra[i + 3] = 255;
+            }
+        }
+        let mut enc = new_encoder(
+            VideoCodec::H265,
+            EncoderConfig {
+                width: w,
+                height: h,
+                fps: 120,
+                bitrate_bps: 8_000_000,
+                high_profile: true,
+            },
+        )
+        .expect("hevc encoder");
+        let mut kf = None;
+        for i in 0..4u64 {
+            if let Some(pkt) = enc
+                .encode(&bgra, w, h, stride, i * 8_333, i == 0)
+                .expect("encode hevc")
+            {
+                kf = Some(pkt);
+                break;
+            }
+        }
+        let kf = kf.expect("hevc keyframe");
+        assert!(kf.is_keyframe);
+        assert!(kf.data.starts_with(&[0, 0, 0, 1]) || kf.data.starts_with(&[0, 0, 1]));
     }
 }

@@ -96,6 +96,8 @@ libc = "0.2"
 # zbus blocks on, `crypto-rust` the pure-Rust session encryption).
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["async-secret-service", "tokio", "crypto-rust"] }
 [target.'cfg(windows)'.dependencies]

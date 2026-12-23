@@ -41,7 +41,7 @@ use bytes::{Bytes, BytesMut};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -61,7 +61,7 @@ use rtci::peer_connection::configuration::interceptor_registry::{
     register_default_interceptors_with_options,
 };
 use rtci::peer_connection::configuration::media_engine::{
-    MIME_TYPE_AV1, MIME_TYPE_H264, MediaEngine,
+    MIME_TYPE_AV1, MIME_TYPE_H264, MIME_TYPE_HEVC, MediaEngine,
 };
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::configuration::{RTCBundlePolicy, RTCConfigurationBuilder};
@@ -75,19 +75,29 @@ use rtci::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
 use rtci::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use rtci::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtci::rtp::codec::h264::H264Packet;
+use rtci::rtp::extension::playout_delay_extension::PlayoutDelayExtension;
 use rtci::rtp::packetizer::{Packetizer, new_packetizer};
 use rtci::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
-    RtpCodecKind,
+    RTCRtpHeaderExtensionCapability, RtpCodecKind,
 };
 use rtci::rtp_transceiver::{RTCRtpSenderId, RTCRtpTransceiverInit, SSRC};
 use rtci::sansio::Protocol;
+use rtci::sdp::extmap::PLAYOUT_DELAY_URI;
+use rtci::statistics::StatsSelector;
+use rtci::statistics::report::RTCStatsReportEntry;
 use rtci_stream_driver::peer::{PeerDriver, PeerDriverConfig};
 use rtci_stream_driver::runtime::{Runtime, TokioRuntime};
 use rtci_stream_driver::sockets::{AddressSelection, PortRange};
 
 /// Video RTP clock rate (Hz) — timestamps advance at 90 kHz for H.264 and AV1.
 const VIDEO_CLOCK_RATE: u32 = 90_000;
+/// H.265 (HEVC) dynamic payload type (offered ahead of H.264 when host has
+/// hardware HEVC, with automatic SDP fallback to H.264 High/Baseline).
+const H265_PAYLOAD_TYPE: u8 = 104;
+/// H.265 `sdp_fmtp_line` matching browser WebRTC HEVC offers (RFC 7798 §7.1:
+/// Main profile, main tier, single-session SRST).
+const H265_FMTP: &str = "level-id=93;profile-id=1;tier-flag=0;tx-mode=SRST";
 /// H.264 High Profile dynamic payload type (preferred when peer supports it).
 const H264_HIGH_PAYLOAD_TYPE: u8 = 102;
 /// H.264 Constrained Baseline dynamic payload type (fallback for older peers).
@@ -96,6 +106,12 @@ const H264_BASELINE_PAYLOAD_TYPE: u8 = 103;
 const AV1_PAYLOAD_TYPE: u8 = 41;
 /// AV1 `sdp_fmtp_line` (main profile, level auto).
 const AV1_FMTP: &str = "profile-id=0";
+/// How often the connected host refreshes ICE candidate-pair RTT to adapt the
+/// `playout-delay` RTP header extension.
+const RTT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Default LAN/direct GCC start bitrate cap when no ICE servers are configured
+/// so 4K60 / 1440p120 bursts cross LAN/Tailscale immediately without slow ramp.
+const LAN_START_BITRATE_CAP: f64 = 30_000_000.0;
 /// Outbound RTP MTU (bytes) for the packetizer, leaving headroom under 1500.
 const RTP_OUTBOUND_MTU: usize = 1200;
 /// `SampleBuilder` reorder window, in RTP sequence numbers.
@@ -130,6 +146,7 @@ pub(crate) fn run(
     event_tx: Sender<TransportEvent>,
     bitrate_bps: Arc<AtomicU32>,
     negotiated_high_profile: Arc<AtomicBool>,
+    negotiated_video_codec: Arc<AtomicU8>,
     pacer_paused: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -145,6 +162,7 @@ pub(crate) fn run(
             event_tx,
             bitrate_bps,
             negotiated_high_profile,
+            negotiated_video_codec,
             pacer_paused,
         )
         .await
@@ -154,6 +172,7 @@ pub(crate) fn run(
 /// The driver loop on `runtime`: one peer connection per session, rebuilt when a
 /// session ends (see [`LoopOutcome`]). Every time handed to the engine is the
 /// runtime's ([`Runtime::now`]), so the loop also runs on a virtual clock.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_on(
     runtime: Arc<dyn Runtime>,
     config: TransportConfig,
@@ -161,6 +180,7 @@ pub(crate) async fn run_on(
     event_tx: Sender<TransportEvent>,
     bitrate_bps: Arc<AtomicU32>,
     negotiated_high_profile: Arc<AtomicBool>,
+    negotiated_video_codec: Arc<AtomicU8>,
     pacer_paused: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let driver_config = driver_config(config.bind_addr)?;
@@ -174,12 +194,14 @@ pub(crate) async fn run_on(
     loop {
         let now = runtime.now();
         negotiated_high_profile.store(false, Ordering::Relaxed);
+        negotiated_video_codec.store(config.video_codec.to_u8(), Ordering::Relaxed);
         pacer_paused.store(false, Ordering::Relaxed);
         let (pc, mut state) = match config.role {
             TransportRole::Host => host_session(
                 &config,
                 &bitrate_bps,
                 &negotiated_high_profile,
+                &negotiated_video_codec,
                 &pacer_paused,
                 now,
             )?,
@@ -187,6 +209,7 @@ pub(crate) async fn run_on(
                 &config,
                 &bitrate_bps,
                 &negotiated_high_profile,
+                &negotiated_video_codec,
                 &pacer_paused,
                 now,
             )?,
@@ -305,12 +328,23 @@ fn video_codec_param(
 
 /// The codec parameters registered on the media engine in preference order.
 ///
-/// For H.264 we advertise High Profile (PT 102, `640032`) first and Constrained
-/// Baseline (PT 103, `42e01f`) second so modern browsers and viewers negotiate
-/// High Profile (CABAC + 8x8 transform, markedly sharper screen text) while
-/// Baseline-only peers still negotiate cleanly on PT 103. AV1 stays unchanged.
+/// - `H265`: advertises HEVC (PT 104) first, H.264 High Profile (PT 102) second,
+///   and Constrained Baseline (PT 103) third so Safari/Chrome negotiate hardware
+///   HEVC while Firefox and native H.264 viewers seamlessly fall back to H.264.
+/// - `H264`: advertises High Profile (PT 102, `640032`) first and Constrained
+///   Baseline (PT 103, `42e01f`) second.
+/// - `Av1`: single-codec AV1 (PT 41).
 fn video_codecs(codec: VideoCodec) -> Vec<RTCRtpCodecParameters> {
     match codec {
+        VideoCodec::H265 => vec![
+            video_codec_param(MIME_TYPE_HEVC, H265_FMTP, H265_PAYLOAD_TYPE),
+            video_codec_param(MIME_TYPE_H264, H264_HIGH_FMTP, H264_HIGH_PAYLOAD_TYPE),
+            video_codec_param(
+                MIME_TYPE_H264,
+                H264_BASELINE_FMTP,
+                H264_BASELINE_PAYLOAD_TYPE,
+            ),
+        ],
         VideoCodec::H264 => vec![
             video_codec_param(MIME_TYPE_H264, H264_HIGH_FMTP, H264_HIGH_PAYLOAD_TYPE),
             video_codec_param(
@@ -321,6 +355,66 @@ fn video_codecs(codec: VideoCodec) -> Vec<RTCRtpCodecParameters> {
         ],
         VideoCodec::Av1 => vec![video_codec_param(MIME_TYPE_AV1, AV1_FMTP, AV1_PAYLOAD_TYPE)],
     }
+}
+
+/// Map a negotiated SDP video MIME type back to [`VideoCodec`].
+fn video_codec_from_mime(mime_type: &str) -> VideoCodec {
+    if mime_type.eq_ignore_ascii_case(MIME_TYPE_HEVC) {
+        VideoCodec::H265
+    } else if mime_type.eq_ignore_ascii_case(MIME_TYPE_AV1) {
+        VideoCodec::Av1
+    } else {
+        VideoCodec::H264
+    }
+}
+
+/// RTT-adaptive `playout-delay` RTP header extension (`10 ms` units).
+///
+/// Tells Chromium/Safari's WebRTC jitter buffer to render immediately (`0/0` ms)
+/// on LAN / Tailscale links (`< 3 ms` RTT), give a tight `0..20 ms` budget on
+/// fast Wi-Fi / regional links (`< 15 ms`), and relax to `0..100 ms` on WAN /
+/// cellular links so jitter never causes stutter.
+fn playout_delay_for_rtt_ms(rtt_ms: Option<f64>) -> PlayoutDelayExtension {
+    match rtt_ms {
+        None => PlayoutDelayExtension {
+            min_delay: 0,
+            max_delay: 0,
+        },
+        Some(ms) if ms < 3.0 => PlayoutDelayExtension {
+            min_delay: 0,
+            max_delay: 0,
+        },
+        Some(ms) if ms < 15.0 => PlayoutDelayExtension {
+            min_delay: 0,
+            max_delay: 2,
+        },
+        Some(_) => PlayoutDelayExtension {
+            min_delay: 0,
+            max_delay: 10,
+        },
+    }
+}
+
+/// Latest STUN connectivity-check RTT (ms) on the active ICE candidate pair.
+fn active_candidate_pair_rtt_ms(pc: &mut RTCPeerConnection, now: Instant) -> Option<f64> {
+    let report = pc.get_stats(now, StatsSelector::None);
+    let mut fallback: Option<f64> = None;
+    for entry in report.iter() {
+        if let RTCStatsReportEntry::IceCandidatePair(pair) = entry
+            && let Some(rtt_secs) = pair.current_round_trip_time
+            && rtt_secs.is_finite()
+            && rtt_secs >= 0.0
+        {
+            let ms = rtt_secs * 1000.0;
+            if pair.nominated {
+                return Some(ms);
+            }
+            if fallback.is_none() {
+                fallback = Some(ms);
+            }
+        }
+    }
+    fallback
 }
 
 /// Whether an H.264 `a=fmtp` line carries a High Profile `profile-level-id`
@@ -359,11 +453,14 @@ fn host_session(
     config: &TransportConfig,
     bitrate_bps: &Arc<AtomicU32>,
     negotiated_high_profile: &Arc<AtomicBool>,
+    negotiated_video_codec: &Arc<AtomicU8>,
     pacer_paused: &Arc<AtomicBool>,
     now: Instant,
 ) -> anyhow::Result<(RTCPeerConnection, RoleState)> {
     // Media engine: register the configured send codec(s) in preference order
-    // (H.264 High + Constrained Baseline, or AV1).
+    // (H.265 + H.264 High + Baseline, H.264 High + Baseline, or AV1), plus the
+    // `playout-delay` RTP header extension so browsers drop their default
+    // 50–100 ms jitter buffer to 0 ms on LAN/Tailscale.
     let mut media_engine = MediaEngine::default();
     let codecs = video_codecs(config.video_codec);
     for codec in &codecs {
@@ -371,6 +468,15 @@ fn host_session(
             .register_codec(codec.clone(), RtpCodecKind::Video)
             .context("register video codec")?;
     }
+    media_engine
+        .register_header_extension(
+            RTCRtpHeaderExtensionCapability {
+                uri: PLAYOUT_DELAY_URI.to_owned(),
+            },
+            RtpCodecKind::Video,
+            None,
+        )
+        .context("register playout-delay header extension")?;
     let primary_codec = codecs[0].clone();
 
     // Interceptor chain: default SDP/codec set (keeps Safari-compatible H.264
@@ -379,8 +485,15 @@ fn host_session(
     // Wi-Fi/TURN jitter spikes don't collapse the target bitrate to 100 kbps,
     // plus `recovery_probing = true` and a tight 400 ms `QueueOverflow::Drop`
     // pacer bound so interactive latency stays pinned near live.
+    // On pure LAN/direct sessions (no ICE servers configured), start with a
+    // higher burst ceiling so 4K60 / 1440p120 keyframes cross immediately.
     let max_bps = f64::from(config.video_bitrate_bps).max(300_000.0);
-    let start_bps = max_bps.min(1_500_000.0);
+    let start_cap = if config.ice_servers.is_empty() {
+        LAN_START_BITRATE_CAP
+    } else {
+        1_500_000.0
+    };
+    let start_bps = max_bps.min(start_cap);
     let mut options = DefaultInterceptorOptions::default();
     options.congestion_start_bitrate = start_bps;
     options.congestion_max_bitrate = max_bps;
@@ -478,6 +591,7 @@ fn host_session(
             sender_id: video_sender_id,
             ssrc: video_ssrc,
             payload_type: primary_codec.payload_type,
+            codec: config.video_codec,
             packetizer,
             base_ts_micros: None,
             last_rtp_offset: 0,
@@ -492,7 +606,10 @@ fn host_session(
         default_bitrate_bps: config.video_bitrate_bps,
         max_bitrate_bps: config.video_bitrate_bps,
         negotiated_high_profile: negotiated_high_profile.clone(),
+        negotiated_video_codec: negotiated_video_codec.clone(),
         pacer_paused: pacer_paused.clone(),
+        playout_delay: playout_delay_for_rtt_ms(None),
+        last_rtt_poll: None,
         last_pacer_discard_kf: None,
         is_host: true,
         negotiated_once: false,
@@ -507,6 +624,7 @@ fn viewer_session(
     config: &TransportConfig,
     bitrate_bps: &Arc<AtomicU32>,
     negotiated_high_profile: &Arc<AtomicBool>,
+    negotiated_video_codec: &Arc<AtomicU8>,
     pacer_paused: &Arc<AtomicBool>,
     now: Instant,
 ) -> anyhow::Result<(RTCPeerConnection, RoleState)> {
@@ -519,6 +637,15 @@ fn viewer_session(
             .register_codec(codec, RtpCodecKind::Video)
             .context("register H264 codec")?;
     }
+    media_engine
+        .register_header_extension(
+            RTCRtpHeaderExtensionCapability {
+                uri: PLAYOUT_DELAY_URI.to_owned(),
+            },
+            RtpCodecKind::Video,
+            None,
+        )
+        .context("register playout-delay header extension")?;
 
     // Default interceptors give us NACK, RTCP reports, and — crucially for the
     // host's GCC — the TWCC *receiver* that generates congestion feedback.
@@ -583,7 +710,10 @@ fn viewer_session(
         default_bitrate_bps: config.video_bitrate_bps,
         max_bitrate_bps: config.video_bitrate_bps,
         negotiated_high_profile: negotiated_high_profile.clone(),
+        negotiated_video_codec: negotiated_video_codec.clone(),
         pacer_paused: pacer_paused.clone(),
+        playout_delay: playout_delay_for_rtt_ms(None),
+        last_rtt_poll: None,
         last_pacer_discard_kf: None,
         is_host: false,
         negotiated_once: false,
@@ -668,8 +798,11 @@ struct VideoSend {
     sender_id: RTCRtpSenderId,
     ssrc: SSRC,
     /// Negotiated wire RTP payload type (updated from `send_codec("")` once the
-    /// remote answer is applied, e.g. 102 for High Profile or 103 for Baseline).
+    /// remote answer is applied, e.g. 104 for H.265, 102 for H.264 High, 103
+    /// for H.264 Baseline).
     payload_type: u8,
+    /// Negotiated video codec currently configured on `packetizer`.
+    codec: VideoCodec,
     packetizer: Box<dyn Packetizer>,
     /// Capture timestamp (µs) of the first access unit sent on this stream,
     /// anchored so the 90 kHz RTP clock advances with zero cumulative rounding
@@ -716,9 +849,16 @@ struct RoleState {
     max_bitrate_bps: u32,
     /// Shared cell recording whether H.264 High Profile was negotiated.
     negotiated_high_profile: Arc<AtomicBool>,
+    /// Shared cell recording the negotiated video codec (encoded as `VideoCodec::to_u8`).
+    negotiated_video_codec: Arc<AtomicU8>,
     /// Shared cell recording whether `rtci`'s pacer has paused the video source
     /// (`RTCRtpSender::target_bitrates` returned `0.0`).
     pacer_paused: Arc<AtomicBool>,
+    /// Current RTT-adaptive `playout-delay` RTP header extension stamped on
+    /// outbound video packets (`0/0` ms on LAN/Tailscale).
+    playout_delay: PlayoutDelayExtension,
+    /// Last virtual/wall instant we polled ICE RTT for `playout_delay` updates.
+    last_rtt_poll: Option<Instant>,
     /// Last time a pacer discard triggered a recovery keyframe (rate-limited).
     last_pacer_discard_kf: Option<Instant>,
 
@@ -868,9 +1008,32 @@ async fn event_loop(
             }
         }
 
+        // 4b. Adapt outbound `playout-delay` RTP header extension to the active
+        //     ICE candidate pair's RTT (0/0 ms on LAN/Tailscale, relaxing only
+        //     on higher-RTT WAN/cellular links).
+        let now = driver.runtime().now();
+        if state.is_host
+            && connected
+            && state
+                .last_rtt_poll
+                .is_none_or(|t| now.saturating_duration_since(t) >= RTT_POLL_INTERVAL)
+        {
+            state.last_rtt_poll = Some(now);
+            let rtt_ms = active_candidate_pair_rtt_ms(driver.pc_mut(), now);
+            let next_pd = playout_delay_for_rtt_ms(rtt_ms);
+            if next_pd != state.playout_delay {
+                tracing::info!(
+                    rtt_ms = ?rtt_ms,
+                    min_ms = next_pd.min_delay * 10,
+                    max_ms = next_pd.max_delay * 10,
+                    "transport(host): updated playout-delay RTP extension"
+                );
+                state.playout_delay = next_pd;
+            }
+        }
+
         // 5. The viewer's sample builder gives a gap up after its wait bound; drive
         //    its `pop` when that comes due even if no packet arrives.
-        let now = driver.runtime().now();
         if state
             .sample_builder
             .as_ref()
@@ -1063,11 +1226,12 @@ fn send_video(
     let ssrc = video.ssrc;
     let payload_type = video.payload_type;
     let sender_id = video.sender_id;
+    let playout_delay = state.playout_delay;
     for mut packet in packets {
         packet.header.ssrc = ssrc;
         packet.header.payload_type = payload_type;
         if let Some(mut sender) = pc.rtp_sender(sender_id)
-            && let Err(e) = sender.write_rtp(now, packet)
+            && let Err(e) = sender.write_rtp_with_playout_delay(now, packet, playout_delay)
         {
             // Common before negotiation completes; not fatal.
             tracing::trace!("transport: write_rtp dropped: {e}");
@@ -1167,14 +1331,39 @@ fn apply_signal(
                     .and_then(|mut s| s.send_codec(""))
             {
                 video.payload_type = negotiated.payload_type;
-                let high = negotiated
-                    .rtp_codec
-                    .mime_type
-                    .eq_ignore_ascii_case(MIME_TYPE_H264)
+                let negotiated_codec = video_codec_from_mime(&negotiated.rtp_codec.mime_type);
+                if negotiated_codec != video.codec {
+                    match negotiated.rtp_codec.payloader() {
+                        Ok(payloader) => {
+                            video.packetizer = Box::new(new_packetizer(
+                                now,
+                                RTP_OUTBOUND_MTU,
+                                negotiated.payload_type,
+                                video.ssrc,
+                                payloader,
+                                Box::new(rtci::rtp::sequence::new_random_sequencer()),
+                                VIDEO_CLOCK_RATE,
+                            ));
+                            video.codec = negotiated_codec;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                mime = %negotiated.rtp_codec.mime_type,
+                                error = %e,
+                                "transport(host): could not build payloader for negotiated codec"
+                            );
+                        }
+                    }
+                }
+                state
+                    .negotiated_video_codec
+                    .store(negotiated_codec.to_u8(), Ordering::Relaxed);
+                let high = negotiated_codec == VideoCodec::H264
                     && is_h264_high_profile(&negotiated.rtp_codec.sdp_fmtp_line);
                 state.negotiated_high_profile.store(high, Ordering::Relaxed);
                 tracing::info!(
                     mime = %negotiated.rtp_codec.mime_type,
+                    codec = ?negotiated_codec,
                     payload_type = negotiated.payload_type,
                     fmtp = %negotiated.rtp_codec.sdp_fmtp_line,
                     high_profile = high,

@@ -48,6 +48,10 @@ message Envelope {
     // Viewer-requested bandwidth / latency balance (added in MINOR 10; older
     // hosts ignore unknown fields and keep their default ceiling).
     SetQuality set_quality = 30;
+    // Viewer-requested virtual display matching its viewport resolution & DPR
+    // (added in MINOR 11; older hosts ignore unknown fields and keep capturing
+    // the physical display).
+    MatchDisplay match_display = 31;
   }
 }
 
@@ -58,12 +62,15 @@ enum Role {
 }
 
 // Video codecs a peer can handle. H.264 is symmetric (encode+decode, and browser-
-// decodable); AV1 is host-encode / browser-decode only (no pure-Rust AV1 decoder),
-// so a native viewer never lists it. Added in MINOR 3.
+// decodable); AV1 is host-encode / browser-decode only (no pure-Rust AV1 decoder);
+// H.265 (HEVC, added in MINOR 11) is hardware-encoded by the host and decoded by
+// modern browsers (Safari, Chrome) with automatic SDP fallback to H.264 for peers
+// that only advertise H.264. Added in MINOR 3.
 enum VideoCodec {
   VIDEO_CODEC_UNSPECIFIED = 0;
   VIDEO_CODEC_H264 = 1;
   VIDEO_CODEC_AV1 = 2;
+  VIDEO_CODEC_H265 = 3;
 }
 
 // Signature scheme and format version of an identity proof (`Hello.signature`,
@@ -363,4 +370,20 @@ message SetQuality {
   uint32 max_fps = 2;
   // Quality/latency bias.
   QualityMode mode = 3;
+}
+
+// --- Viewer-matched virtual display (added in MINOR 11) --------------------
+
+// Viewer -> host: create/resize (enabled=true) or tear down (enabled=false) a
+// host-side virtual display matching the viewer's viewport so remote sessions
+// run edge-to-edge at native aspect & crisp HiDPI without letterboxing.
+message MatchDisplay {
+  bool enabled = 1;
+  // Logical width/height in pixels (host clamps to safe bounds, e.g. 640..=5120).
+  uint32 width = 2;
+  uint32 height = 3;
+  // Request 2x HiDPI backing store (Retina) when supported by the host OS.
+  bool hidpi = 4;
+  // Desired refresh rate in Hz (0 = host default, typically 60).
+  uint32 refresh_hz = 5;
 }

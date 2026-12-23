@@ -37,6 +37,16 @@ pub(crate) fn to_transport_codec(c: codec::VideoCodec) -> rmd_transport::VideoCo
     match c {
         codec::VideoCodec::H264 => rmd_transport::VideoCodec::H264,
         codec::VideoCodec::Av1 => rmd_transport::VideoCodec::Av1,
+        codec::VideoCodec::H265 => rmd_transport::VideoCodec::H265,
+    }
+}
+
+/// Map the transport's negotiated `VideoCodec` back to the codec crate's enum.
+pub(crate) fn from_transport_codec(c: rmd_transport::VideoCodec) -> codec::VideoCodec {
+    match c {
+        rmd_transport::VideoCodec::H264 => codec::VideoCodec::H264,
+        rmd_transport::VideoCodec::Av1 => codec::VideoCodec::Av1,
+        rmd_transport::VideoCodec::H265 => codec::VideoCodec::H265,
     }
 }
 
@@ -46,19 +56,24 @@ pub(crate) fn to_proto_codec(c: codec::VideoCodec) -> proto::VideoCodec {
     match c {
         codec::VideoCodec::H264 => proto::VideoCodec::H264,
         codec::VideoCodec::Av1 => proto::VideoCodec::Av1,
+        codec::VideoCodec::H265 => proto::VideoCodec::H265,
     }
 }
 
 /// Reject a viewer that cannot decode the codec this host is sending. An empty
 /// `supported_video_codecs` means a MINOR<5 peer, which is H.264-only — so an
-/// AV1 host correctly refuses it, and an H.264 host accepts it.
+/// AV1 host correctly refuses it, and an H.264 or H.265 (auto-H.264-fallback)
+/// host accepts it.
 fn check_codec_compatible(h: &proto::Hello, host_codec: proto::VideoCodec) -> Result<(), String> {
     let supported: Vec<i32> = if h.supported_video_codecs.is_empty() {
         vec![proto::VideoCodec::H264 as i32]
     } else {
         h.supported_video_codecs.clone()
     };
-    if supported.contains(&(host_codec as i32)) {
+    let compatible = supported.contains(&(host_codec as i32))
+        || (host_codec == proto::VideoCodec::H265
+            && supported.contains(&(proto::VideoCodec::H264 as i32)));
+    if compatible {
         Ok(())
     } else {
         Err(format!(
@@ -738,7 +753,9 @@ where
                     // Fresh throttle state for the next connection.
                     pw_throttle.reset();
                     // Stop capturing so nothing is grabbed (and the OS screen-share
-                    // indicator clears) while no viewer is connected.
+                    // indicator clears) while no viewer is connected. Also tear down
+                    // any viewer-matched virtual display so no orphan screen remains.
+                    let _ = video.set_match_display(None);
                     video.pause();
                     on_status(HostStatus::Ended);
                 }
@@ -749,6 +766,8 @@ where
                     let set_max_bitrate = |cap: Option<u32>| {
                         transport.set_max_bitrate_bps(cap);
                     };
+                    let active_codec =
+                        to_proto_codec(from_transport_codec(transport.negotiated_video_codec()));
                     let outcome = handle_control(
                         &bytes,
                         &send,
@@ -763,7 +782,7 @@ where
                         peer_fingerprint.as_deref().unwrap_or("-"),
                         cfg.identity.as_deref(),
                         &cfg.device_name,
-                        to_proto_codec(cfg.video_codec),
+                        active_codec,
                         cfg.bitrate_bps,
                         cfg.fps,
                         cfg.connect_password.as_deref(),
@@ -849,6 +868,15 @@ pub(crate) trait VideoPlane {
     /// pixel count 2.25× for fluid 60 fps updates). `None` restores the host's
     /// configured cap.
     fn set_resolution_cap(&mut self, _cap: Option<(u32, u32)>) {}
+    /// Enable/resize (`Some(spec)`) or disable (`None`) a viewer-matched virtual
+    /// display. Returns `true` if the active display list or captured display
+    /// changed so the caller can broadcast an updated `DisplayList`.
+    fn set_match_display(
+        &mut self,
+        _spec: Option<crate::virtual_display::VirtualDisplaySpec>,
+    ) -> bool {
+        false
+    }
     /// Emit an IDR now (viewer join / decoder PLI).
     fn request_keyframe(&mut self);
     /// The captured output's rect for absolute-pointer mapping, if known.
@@ -945,6 +973,12 @@ impl VideoPlane for LocalVideoPlane {
     fn set_resolution_cap(&mut self, cap: Option<(u32, u32)>) {
         self.ctl.set_resolution_cap(cap);
     }
+    fn set_match_display(
+        &mut self,
+        spec: Option<crate::virtual_display::VirtualDisplaySpec>,
+    ) -> bool {
+        self.ctl.set_match_display(spec)
+    }
     fn request_keyframe(&mut self) {
         self.ctl.force_keyframe.store(true, Ordering::Relaxed);
     }
@@ -1000,6 +1034,10 @@ pub(crate) struct CaptureController {
     /// persisting a refreshed Wayland portal restore token. `None` disables
     /// persistence (the token still works for the current process).
     identity: Option<Arc<crate::identity::DeviceIdentity>>,
+    /// Active viewer-matched virtual display (macOS `CGVirtualDisplay`), if any.
+    virtual_display: Option<crate::virtual_display::VirtualDisplay>,
+    /// Physical display index active before Match Screen created a virtual display.
+    saved_display: Option<usize>,
 }
 
 impl CaptureController {
@@ -1023,6 +1061,8 @@ impl CaptureController {
             handle: None,
             force_keyframe,
             identity,
+            virtual_display: None,
+            saved_display: None,
         })
     }
 
@@ -1228,6 +1268,132 @@ impl CaptureController {
             Err(e) => tracing::warn!(error=%e, id, "failed to switch display"),
         }
     }
+
+    /// Create/resize (`Some(spec)`) or tear down (`None`) a viewer-matched
+    /// virtual display and switch capture onto it cleanly.
+    pub(crate) fn set_match_display(
+        &mut self,
+        spec: Option<crate::virtual_display::VirtualDisplaySpec>,
+    ) -> bool {
+        match spec {
+            Some(spec) => {
+                let was_existing = self.virtual_display.is_some();
+                let prev_count = self.displays.len();
+                let res = if let Some(vd) = self.virtual_display.as_mut() {
+                    vd.resize(spec)
+                } else {
+                    match crate::virtual_display::VirtualDisplay::create(
+                        "RTCI Virtual Display",
+                        spec,
+                    ) {
+                        Ok(vd) => {
+                            self.saved_display = Some(self.current);
+                            self.virtual_display = Some(vd);
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+                if let Err(e) = res {
+                    tracing::warn!(error = %e, "match_display request failed");
+                    return false;
+                }
+                // Wait briefly for CoreGraphics / ScreenCaptureKit to register
+                // the newly created virtual monitor (or its updated geometry) in
+                // `list_displays()`. HiDPI displays report 2x backing pixels.
+                let matches_spec = |d: &capture::DisplayInfo| {
+                    (d.width == spec.width && d.height == spec.height)
+                        || (d.width == spec.width.saturating_mul(2)
+                            && d.height == spec.height.saturating_mul(2))
+                };
+                let mut refreshed = platform_capture::list_displays().unwrap_or_default();
+                for _ in 0..20 {
+                    let ready = if was_existing {
+                        refreshed.iter().any(matches_spec)
+                    } else {
+                        refreshed.len() > prev_count
+                    };
+                    if ready {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                    refreshed = platform_capture::list_displays().unwrap_or_default();
+                }
+                if refreshed.is_empty() {
+                    return false;
+                }
+                self.displays = refreshed;
+                let target_idx = self
+                    .displays
+                    .iter()
+                    .position(matches_spec)
+                    .unwrap_or_else(|| self.displays.len().saturating_sub(1));
+                self.current = target_idx;
+                if self.handle.is_some() {
+                    match platform_capture::start_capture(
+                        self.fitted_config(),
+                        target_idx,
+                        self.frame_tx.clone(),
+                    ) {
+                        Ok(handle) => {
+                            let token = handle.restore_token();
+                            self.handle = Some(handle);
+                            self.absorb_restore_token(token);
+                            self.force_keyframe.store(true, Ordering::Relaxed);
+                            tracing::info!(
+                                display = target_idx,
+                                width = spec.width,
+                                height = spec.height,
+                                hidpi = spec.hidpi,
+                                "switched capture to viewer-matched virtual display"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "failed to capture virtual display");
+                        }
+                    }
+                }
+                true
+            }
+            None => {
+                if self.virtual_display.take().is_none() {
+                    return false;
+                }
+                // Give CoreGraphics a moment to drop the virtual display before
+                // re-enumerating physical monitors.
+                std::thread::sleep(Duration::from_millis(80));
+                self.displays = platform_capture::list_displays().unwrap_or_default();
+                let restored = self
+                    .saved_display
+                    .take()
+                    .unwrap_or(0)
+                    .min(self.displays.len().saturating_sub(1));
+                self.current = restored;
+                if self.handle.is_some() {
+                    match platform_capture::start_capture(
+                        self.fitted_config(),
+                        restored,
+                        self.frame_tx.clone(),
+                    ) {
+                        Ok(handle) => {
+                            let token = handle.restore_token();
+                            self.handle = Some(handle);
+                            self.absorb_restore_token(token);
+                            self.force_keyframe.store(true, Ordering::Relaxed);
+                            tracing::info!(
+                                display = restored,
+                                "restored capture to physical display after removing virtual display"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "failed to restore physical display capture");
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
 }
 
 /// How long the encode thread waits for a new captured frame before falling
@@ -1322,8 +1488,23 @@ fn spawn_encode_thread(
     std::thread::Builder::new()
         .name("rmd-encode".into())
         .spawn(move || {
-            let mut encoder = match codec::new_encoder(video_codec, enc_cfg) {
+            let mut active_codec = video_codec;
+            let mut encoder = match codec::new_encoder(active_codec, enc_cfg) {
                 Ok(e) => e,
+                Err(e) if active_codec == codec::VideoCodec::H265 => {
+                    tracing::warn!(
+                        error = %e,
+                        "H.265 encoder unavailable; falling back to H.264"
+                    );
+                    active_codec = codec::VideoCodec::H264;
+                    match codec::new_encoder(active_codec, enc_cfg) {
+                        Ok(e) => e,
+                        Err(e2) => {
+                            tracing::error!(error=%e2, "H.264 fallback encoder init failed");
+                            return;
+                        }
+                    }
+                }
                 Err(e) => {
                     tracing::error!(error=%e, "encoder init failed");
                     return;
@@ -1425,7 +1606,37 @@ fn spawn_encode_thread(
                 }
 
                 // Track the GCC target (bounded by any viewer cap), quality/latency
-                // mode, and negotiated H.264 profile so the stream adapts live.
+                // mode, negotiated video codec (H.265 vs H.264 fallback), and
+                // negotiated H.264 profile so the stream adapts live.
+                let want_codec = from_transport_codec(sender.negotiated_video_codec());
+                if want_codec != active_codec {
+                    let mut next_cfg = enc_cfg;
+                    next_cfg.high_profile = sender.negotiated_h264_high_profile();
+                    next_cfg.fps = quality.max_fps.unwrap_or(enc_cfg.fps);
+                    next_cfg.bitrate_bps = match quality.max_bitrate_bps {
+                        Some(cap) => sender.target_bitrate_bps().min(cap),
+                        None => sender.target_bitrate_bps(),
+                    };
+                    match codec::new_encoder(want_codec, next_cfg) {
+                        Ok(new_enc) => {
+                            tracing::info!(
+                                from = active_codec.as_str(),
+                                to = want_codec.as_str(),
+                                "encode: switched video encoder to match SDP negotiation"
+                            );
+                            encoder = new_enc;
+                            active_codec = want_codec;
+                            force_keyframe.store(true, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                codec = want_codec.as_str(),
+                                error = %e,
+                                "encode: could not switch video encoder; keeping active codec"
+                            );
+                        }
+                    }
+                }
                 let target_bps = match quality.max_bitrate_bps {
                     Some(cap) => sender.target_bitrate_bps().min(cap),
                     None => sender.target_bitrate_bps(),
@@ -1977,7 +2188,7 @@ fn handle_control(
             let max_fps = if q.max_fps == 0 {
                 None
             } else {
-                Some(q.max_fps.clamp(5, host_fps.max(60)))
+                Some(q.max_fps.clamp(5, host_fps.max(120)))
             };
             let mode = proto::QualityMode::try_from(q.mode).unwrap_or(proto::QualityMode::Balanced);
             let next = StreamQuality {
@@ -1994,6 +2205,20 @@ fn handle_control(
                 mode = ?mode,
                 "viewer updated stream bandwidth/quality balance"
             );
+        }
+        Payload::MatchDisplay(req) => {
+            let spec = req
+                .enabled
+                .then_some(crate::virtual_display::VirtualDisplaySpec {
+                    width: req.width,
+                    height: req.height,
+                    hidpi: req.hidpi,
+                    refresh_hz: req.refresh_hz,
+                });
+            if video.set_match_display(spec) {
+                send(proto::display_list(video.descriptors()));
+                video.request_keyframe();
+            }
         }
         _ => {}
     }
@@ -2078,6 +2303,7 @@ mod tests {
             Payload::SetZoom(pb::SetZoom::default()),
             Payload::ViewportHint(pb::ViewportHint::default()),
             Payload::SetQuality(pb::SetQuality::default()),
+            Payload::MatchDisplay(pb::MatchDisplay::default()),
         ];
         for p in &gated {
             assert!(
@@ -2133,6 +2359,7 @@ mod tests {
             Payload::SetZoom(pb::SetZoom::default()),
             Payload::ViewportHint(pb::ViewportHint::default()),
             Payload::SetQuality(pb::SetQuality::default()),
+            Payload::MatchDisplay(pb::MatchDisplay::default()),
         ];
         for p in &passthrough {
             assert!(
@@ -2725,6 +2952,13 @@ mod tests {
         let legacy = hello_with_codecs(vec![]);
         assert!(check_codec_compatible(&legacy, VideoCodec::H264).is_ok());
         assert!(check_codec_compatible(&legacy, VideoCodec::Av1).is_err());
+        // H.265 host offers H.264 as automatic SDP fallback, so both H.265 and
+        // H.264-only (native/legacy/Firefox) viewers are accepted cleanly.
+        assert!(check_codec_compatible(&native, VideoCodec::H265).is_ok());
+        assert!(check_codec_compatible(&legacy, VideoCodec::H265).is_ok());
+        let hevc_browser =
+            hello_with_codecs(vec![VideoCodec::H265 as i32, VideoCodec::H264 as i32]);
+        assert!(check_codec_compatible(&hevc_browser, VideoCodec::H265).is_ok());
     }
 
     #[test]

@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>RTCI Access — Direct LAN</title>
+<style>
+  :root{--bg:#0b0d11;--panel:rgba(18,21,28,.86);--border:#2a2f3a;--text:#e6e8ec;--muted:#9aa3b2;--accent:#4f8cff;--ok:#39d98a;--err:#ff5c5c;}
+  *{box-sizing:border-box;}
+  html,body{margin:0;height:100%;background:#000;color:var(--text);font:13px system-ui,-apple-system,Segoe UI,Roboto,sans-serif;overflow:hidden;}
+  #bar{position:fixed;top:0;left:0;right:0;height:44px;display:flex;align-items:center;gap:8px;padding:0 12px;
+    background:var(--panel);backdrop-filter:blur(8px);border-bottom:1px solid var(--border);z-index:20;}
+  .logo{padding:3px 7px;border-radius:6px;background:linear-gradient(135deg,var(--accent),#8a5cff);font-weight:700;font-size:11px;letter-spacing:1.2px;}
+  #pill{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;border:1px solid var(--border);font-size:12px;color:var(--muted);}
+  #pill .dot{width:7px;height:7px;border-radius:50%;background:currentColor;}
+  #pill.ok{color:var(--ok);border-color:rgba(57,217,138,.35);background:rgba(57,217,138,.12);}
+  #pill.err{color:var(--err);border-color:rgba(255,92,92,.35);background:rgba(255,92,92,.12);}
+  #stats{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  .sp{flex:1;}
+  button{padding:5px 10px;border-radius:7px;border:1px solid var(--border);background:transparent;color:var(--text);font-weight:600;font-size:12px;cursor:pointer;}
+  button:hover{border-color:var(--accent);}
+  button.on{background:var(--accent);border-color:var(--accent);color:#fff;}
+  #stage{position:fixed;top:44px;left:0;right:0;bottom:0;display:grid;place-items:center;background:#000;}
+  video{max-width:100%;max-height:100%;width:auto;height:auto;outline:none;touch-action:none;cursor:default;}
+  #pw{position:fixed;inset:0;display:none;place-items:center;background:rgba(0,0,0,.65);z-index:50;}
+  #pw.show{display:grid;}
+  #pw .box{background:#171a21;border:1px solid var(--border);border-radius:12px;padding:20px;width:min(340px,90vw);}
+  #pw input{width:100%;margin:10px 0;padding:10px;border-radius:8px;border:1px solid var(--border);background:#1e222b;color:var(--text);}
+  #pw .row{display:flex;justify-content:flex-end;gap:8px;}
+</style>
+</head>
+<body>
+<div id="bar">
+  <span class="logo">RTCI</span>
+  <span id="pill"><span class="dot"></span><span id="plab">Connecting…</span></span>
+  <span id="stats"></span>
+  <div class="sp"></div>
+  <button id="matchBtn" title="Create a HiDPI virtual display matching this window">Match Screen</button>
+  <button id="fpsBtn" title="Toggle 60 / 120 fps target">60 fps</button>
+  <button id="fsBtn" title="Fullscreen">Fullscreen</button>
+</div>
+<div id="stage"><video id="vid" autoplay playsinline muted tabindex="0"></video></div>
+<div id="pw"><div class="box">
+  <div style="font-weight:600">Connection password</div>
+  <input id="pwIn" type="password" placeholder="Password" autocomplete="off">
+  <div class="row"><button id="pwGo" class="on">Connect</button></div>
+</div></div>
+<script>
+(function(){
+  const $=id=>document.getElementById(id), vid=$('vid');
+  const q=new URLSearchParams(location.search);
+  const tok=q.get('t')||sessionStorage.getItem('rtci_direct_tok')||'';
+  if(q.get('t')){ sessionStorage.setItem('rtci_direct_tok', tok); history.replaceState({}, '', '/'); }
+  const setPill=(cls,txt)=>{ $('pill').className=cls; $('plab').textContent=txt; };
+
+  // Minimal protobuf wire encoder/decoder for rmd.v1.Envelope (PROTOCOL_MAJOR=1, MINOR=11).
+  const encVar=(n,out)=>{ n=BigInt(n); while(n>=0x80n){ out.push(Number((n&0x7fn)|0x80n)); n>>=7n; } out.push(Number(n)); };
+  const encTag=(f,w,out)=>encVar((f<<3)|w,out);
+  const encBytes=(f,bytes,out)=>{ encTag(f,2,out); encVar(bytes.length,out); for(let i=0;i<bytes.length;i++) out.push(bytes[i]); };
+  const encStr=(f,s,out)=>encBytes(f,new TextEncoder().encode(s),out);
+  const encF64=(f,v,out)=>{ encTag(f,1,out); const b=new Uint8Array(8); new DataView(b.buffer).setFloat64(0,v,true); for(const x of b) out.push(x); };
+  const env=(field,inner)=>{ const o=[]; encTag(1,0,o); encVar(1,o); encTag(2,0,o); encVar(11,o); encBytes(field,inner,o); return new Uint8Array(o); };
+  const detectCodecs=()=>{
+    const out=[]; let hevc=false, av1=false;
+    try{
+      const caps=RTCRtpReceiver.getCapabilities&&RTCRtpReceiver.getCapabilities('video');
+      for(const c of (caps&&caps.codecs)||[]){
+        const m=(c.mimeType||'').toLowerCase();
+        if(m==='video/h265') hevc=true;
+        if(m==='video/av1') av1=true;
+      }
+    }catch(_){}
+    if(hevc) out.push(3);
+    out.push(1);
+    if(av1) out.push(2);
+    return out;
+  };
+  const makeHello=(pw)=>{
+    const h=[];
+    encStr(1,'direct-browser',h);
+    encTag(2,0,h); encVar(2,h); // ROLE_VIEWER
+    const codecs=detectCodecs();
+    const packed=[]; for(const c of codecs) encVar(c,packed);
+    encBytes(6,packed,h);
+    if(pw) encStr(7,pw,h);
+    return env(10,h);
+  };
+  const makeMouseMove=(x,y)=>{ const m=[]; encF64(1,x,m); encF64(2,y,m); const i=[]; encBytes(1,m,i); return env(12,i); };
+  const makeMouseBtn=(btn,pressed,x,y)=>{ const m=[]; encTag(1,0,m); encVar(btn,m); if(pressed){encTag(2,0,m); encVar(1,m);} encF64(3,x,m); encF64(4,y,m); const i=[]; encBytes(2,m,i); return env(12,i); };
+  const makeScroll=(dx,dy)=>{ const m=[]; encF64(1,dx,m); encF64(2,dy,m); const i=[]; encBytes(3,m,i); return env(12,i); };
+  const makeKey=(hid,pressed,mods)=>{ const k=[]; encTag(1,0,k); encVar(hid,k); if(pressed){encTag(2,0,k); encVar(1,k);} if(mods){encTag(3,0,k); encVar(mods,k);} const i=[]; encBytes(4,k,i); return env(12,i); };
+  const makeSetQuality=(maxBps,maxFps,mode)=>{ const m=[]; if(maxBps){encTag(1,0,m); encVar(maxBps,m);} if(maxFps){encTag(2,0,m); encVar(maxFps,m);} if(mode){encTag(3,0,m); encVar(mode,m);} return env(30,m); };
+  const makeMatchDisplay=(en,w,h,hidpi,hz)=>{ const m=[]; if(en){encTag(1,0,m); encVar(1,m);} encTag(2,0,m); encVar(w,m); encTag(3,0,m); encVar(h,m); if(hidpi){encTag(4,0,m); encVar(1,m);} encTag(5,0,m); encVar(hz,m); return env(31,m); };
+
+  // Basic USB HID usage map for common browser KeyboardEvent.code values.
+  const HID={KeyA:4,KeyB:5,KeyC:6,KeyD:7,KeyE:8,KeyF:9,KeyG:10,KeyH:11,KeyI:12,KeyJ:13,KeyK:14,KeyL:15,KeyM:16,KeyN:17,KeyO:18,KeyP:19,KeyQ:20,KeyR:21,KeyS:22,KeyT:23,KeyU:24,KeyV:25,KeyW:26,KeyX:27,KeyY:28,KeyZ:29,
+    Digit1:30,Digit2:31,Digit3:32,Digit4:33,Digit5:34,Digit6:35,Digit7:36,Digit8:37,Digit9:38,Digit0:39,
+    Enter:40,Escape:41,Backspace:42,Tab:43,Space:44,Minus:45,Equal:46,BracketLeft:47,BracketRight:48,Backslash:49,Semicolon:51,Quote:52,Backquote:53,Comma:54,Period:55,Slash:56,CapsLock:57,
+    F1:58,F2:59,F3:60,F4:61,F5:62,F6:63,F7:64,F8:65,F9:66,F10:67,F11:68,F12:69,Delete:76,Home:74,PageUp:75,End:77,PageDown:78,ArrowRight:79,ArrowLeft:80,ArrowDown:81,ArrowUp:82,
+    ControlLeft:224,ShiftLeft:225,AltLeft:226,MetaLeft:227,ControlRight:228,ShiftRight:229,AltRight:230,MetaRight:231};
+  const modsOf=e=>(e.shiftKey?1:0)|(e.ctrlKey?2:0)|(e.altKey?4:0)|(e.metaKey?8:0);
+
+  // Decode HelloAck flags (accepted=field 1, password_required=field 8).
+  const parseAck=(buf)=>{
+    const u=new Uint8Array(buf); let i=0;
+    const rv=()=>{ let v=0,s=0; while(i<u.length){ const b=u[i++]; v|=(b&0x7f)<<s; if(!(b&0x80)) break; s+=7; } return v; };
+    const skip=w=>{ if(w===0) rv(); else if(w===1) i+=8; else if(w===2){ const n=rv(); i+=n; } else if(w===5) i+=4; };
+    let ackSlice=null;
+    while(i<u.length){ const tag=rv(), f=tag>>>3, w=tag&7; if(f===11&&w===2){ const n=rv(); ackSlice=u.subarray(i,i+n); i+=n; } else skip(w); }
+    if(!ackSlice) return null;
+    i=0; const a=ackSlice; let accepted=false, pwReq=false;
+    const rv2=()=>{ let v=0,s=0; while(i<a.length){ const b=a[i++]; v|=(b&0x7f)<<s; if(!(b&0x80)) break; s+=7; } return v; };
+    while(i<a.length){ const tag=rv2(), f=tag>>>3, w=tag&7;
+      if(f===1&&w===0) accepted=rv2()!==0;
+      else if(f===8&&w===0) pwReq=rv2()!==0;
+      else if(w===0) rv2(); else if(w===1) i+=8; else if(w===2){ const n=rv2(); i+=n; } else if(w===5) i+=4;
+    }
+    return {accepted, pwReq};
+  };
+
+  let dc=null, pc=null, matchOn=false, targetFps=60;
+  const sendDc=bytes=>{ if(dc&&dc.readyState==='open') dc.send(bytes); };
+  const norm=e=>{ const r=vid.getBoundingClientRect(); return [Math.max(0,Math.min(1,(e.clientX-r.left)/Math.max(1,r.width))), Math.max(0,Math.min(1,(e.clientY-r.top)/Math.max(1,r.height)))]; };
+
+  const wsProto=location.protocol==='https:'?'wss:':'ws:';
+  const ws=new WebSocket(`${wsProto}//${location.host}/ws?t=${encodeURIComponent(tok)}`);
+  pc=new RTCPeerConnection({iceServers:[]});
+  pc.onicecandidate=e=>{ if(e.candidate&&e.candidate.candidate&&ws.readyState===1) ws.send(JSON.stringify({type:'candidate',data:e.candidate.candidate})); };
+  pc.ontrack=e=>{ vid.srcObject=e.streams[0]||new MediaStream([e.track]); vid.play().catch(()=>{}); };
+  pc.onconnectionstatechange=()=>{
+    if(pc.connectionState==='connected') setPill('ok','Direct Live');
+    else if(pc.connectionState==='failed'||pc.connectionState==='closed') setPill('err','Disconnected');
+  };
+  pc.ondatachannel=e=>{
+    dc=e.channel; dc.binaryType='arraybuffer';
+    dc.onopen=()=>sendDc(makeHello(''));
+    dc.onmessage=ev=>{
+      const ack=parseAck(ev.data);
+      if(!ack) return;
+      if(ack.pwReq){ $('pw').classList.add('show'); $('pwIn').focus(); setPill('','Password required'); }
+      else if(ack.accepted){ $('pw').classList.remove('show'); setPill('ok','Direct Live'); sendDc(makeSetQuality(0,targetFps,0)); }
+      else setPill('err','Rejected');
+    };
+  };
+  ws.onmessage=async ev=>{
+    const msg=JSON.parse(ev.data);
+    if(msg.type==='offer'){
+      const d=JSON.parse(msg.data);
+      await pc.setRemoteDescription(d);
+      const ans=await pc.createAnswer();
+      await pc.setLocalDescription(ans);
+      ws.send(JSON.stringify({type:'answer',data:JSON.stringify(pc.localDescription)}));
+    } else if(msg.type==='candidate'){
+      await pc.addIceCandidate({candidate:msg.data,sdpMid:'0',sdpMLineIndex:0}).catch(()=>{});
+    }
+  };
+  ws.onclose=()=>setPill('err','Signaling closed');
+
+  $('pwGo').onclick=()=>{ sendDc(makeHello($('pwIn').value)); };
+  $('pwIn').onkeydown=e=>{ if(e.key==='Enter') $('pwGo').click(); };
+
+  const sendMatch=()=>{
+    const w=Math.max(640,Math.round(window.innerWidth));
+    const h=Math.max(480,Math.round(window.innerHeight-44));
+    sendDc(makeMatchDisplay(matchOn,w,h,window.devicePixelRatio>=1.5,targetFps));
+    $('matchBtn').classList.toggle('on',matchOn);
+  };
+  $('matchBtn').onclick=()=>{ matchOn=!matchOn; sendMatch(); };
+  let rT=null; window.addEventListener('resize',()=>{ if(!matchOn) return; clearTimeout(rT); rT=setTimeout(sendMatch,250); });
+  $('fpsBtn').onclick=()=>{
+    targetFps=targetFps===60?120:60;
+    $('fpsBtn').textContent=targetFps+' fps';
+    $('fpsBtn').classList.toggle('on',targetFps===120);
+    sendDc(makeSetQuality(0,targetFps,0));
+    if(matchOn) sendMatch();
+  };
+  $('fsBtn').onclick=()=>{ if(!document.fullscreenElement) document.documentElement.requestFullscreen().catch(()=>{}); else document.exitFullscreen().catch(()=>{}); };
+
+  vid.onmousemove=e=>{ const [x,y]=norm(e); sendDc(makeMouseMove(x,y)); };
+  vid.onmousedown=e=>{ e.preventDefault(); vid.focus(); const [x,y]=norm(e); const b=e.button===2?2:e.button===1?3:1; sendDc(makeMouseBtn(b,true,x,y)); };
+  vid.onmouseup=e=>{ e.preventDefault(); const [x,y]=norm(e); const b=e.button===2?2:e.button===1?3:1; sendDc(makeMouseBtn(b,false,x,y)); };
+  vid.oncontextmenu=e=>e.preventDefault();
+  vid.onwheel=e=>{ e.preventDefault(); sendDc(makeScroll(e.deltaX/100,-e.deltaY/100)); };
+  window.addEventListener('keydown',e=>{ if($('pw').classList.contains('show')) return; const h=HID[e.code]; if(h){ e.preventDefault(); sendDc(makeKey(h,true,modsOf(e))); } });
+  window.addEventListener('keyup',e=>{ if($('pw').classList.contains('show')) return; const h=HID[e.code]; if(h){ e.preventDefault(); sendDc(makeKey(h,false,modsOf(e))); } });
+
+  // Live stats pill (1 Hz)
+  let pB=0,pT=0,pJd=0,pJe=0;
+  setInterval(async()=>{
+    if(!pc||pc.connectionState!=='connected') return;
+    try{
+      const rep=await pc.getStats(); let bytes=0,ts=0,fps=null,rtt=null,buf=null,jd=0,je=0,cid=null,cs={};
+      rep.forEach(r=>{
+        if(r.type==='codec'&&r.id&&r.mimeType) cs[r.id]=r.mimeType.replace(/^video\//i,'');
+        if(r.type==='inbound-rtp'&&r.kind==='video'){ bytes=r.bytesReceived||0; ts=r.timestamp||0; jd=r.jitterBufferDelay||0; je=r.jitterBufferEmittedCount||0; cid=r.codecId; if(typeof r.framesPerSecond==='number') fps=Math.round(r.framesPerSecond); }
+        if(r.type==='candidate-pair'&&(r.nominated||r.state==='succeeded')&&typeof r.currentRoundTripTime==='number') rtt=Math.round(r.currentRoundTripTime*1000);
+      });
+      const parts=[];
+      if(cid&&cs[cid]) parts.push(cs[cid]);
+      if(pT&&ts>pT&&bytes>=pB){ const mb=((bytes-pB)*8)/((ts-pT)*1000); parts.push(mb>=1?mb.toFixed(1)+' Mbps':Math.round(mb*1000)+' kbps'); }
+      if(fps!==null) parts.push(fps+' fps');
+      if(rtt!==null) parts.push(rtt+' ms RTT');
+      if(pJe&&je>pJe&&jd>=pJd) parts.push(Math.round(((jd-pJd)/(je-pJe))*1000)+' ms buf');
+      pB=bytes; pT=ts; pJd=jd; pJe=je;
+      $('stats').textContent=parts.join(' · ');
+    }catch(_){}
+  },1000);
+})();
+</script>
+</body>
+</html>

@@ -15,7 +15,7 @@
 
 use bytes::Bytes;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -38,14 +38,34 @@ pub enum TransportRole {
 ///
 /// A transport-local mirror of `rmd_codec::VideoCodec`, kept here so the
 /// transport doesn't link the (C) codec crate. The host registers the matching
-/// SDP codec; the fork's payloader is selected automatically from the MIME type.
-/// The viewer's receive path is always H.264 (AV1 has no pure-Rust decoder and is
-/// consumed only by the browser WASM viewer).
+/// SDP codec(s); when `H265` is selected, H.265 is offered first with H.264
+/// High and Constrained Baseline as automatic SDP fallbacks so HEVC-capable
+/// browsers negotiate hardware H.265 while H.264-only viewers fall back
+/// seamlessly. The native viewer's receive path is always H.264.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum VideoCodec {
     #[default]
     H264,
     Av1,
+    H265,
+}
+
+impl VideoCodec {
+    pub(crate) const fn to_u8(self) -> u8 {
+        match self {
+            Self::H264 => 1,
+            Self::Av1 => 2,
+            Self::H265 => 3,
+        }
+    }
+
+    pub(crate) const fn from_u8(v: u8) -> Self {
+        match v {
+            2 => Self::Av1,
+            3 => Self::H265,
+            _ => Self::H264,
+        }
+    }
 }
 
 /// A single ICE server: one or more URLs sharing an optional credential.
@@ -244,6 +264,7 @@ pub struct TransportSender {
     cmd_tx: UnboundedSender<DriverCmd>,
     bitrate_bps: Arc<AtomicU32>,
     negotiated_high_profile: Arc<AtomicBool>,
+    negotiated_video_codec: Arc<AtomicU8>,
     pacer_paused: Arc<AtomicBool>,
 }
 
@@ -292,6 +313,14 @@ impl TransportSender {
         self.negotiated_high_profile.load(Ordering::Relaxed)
     }
 
+    /// The video codec actually negotiated with the remote peer in SDP
+    /// (host-side). When the host offered `H265` with H.264 fallback, this
+    /// resolves to `H265` for HEVC-capable browsers and `H264` for H.264-only
+    /// peers as soon as the remote Answer is applied.
+    pub fn negotiated_video_codec(&self) -> VideoCodec {
+        VideoCodec::from_u8(self.negotiated_video_codec.load(Ordering::Relaxed))
+    }
+
     /// Whether `rtci`'s pacer has paused the video source because its outbound
     /// queue exceeds half its queue time limit (`RTCRtpSender::target_bitrates`
     /// returned `0.0`). While `true`, the host encoder should hold off encoding
@@ -323,6 +352,8 @@ impl Transport {
         let driver_bitrate = bitrate_bps.clone();
         let negotiated_high_profile = Arc::new(AtomicBool::new(false));
         let driver_high_profile = negotiated_high_profile.clone();
+        let negotiated_video_codec = Arc::new(AtomicU8::new(config.video_codec.to_u8()));
+        let driver_video_codec = negotiated_video_codec.clone();
         let pacer_paused = Arc::new(AtomicBool::new(false));
         let driver_pacer_paused = pacer_paused.clone();
         // Either role may hold TURN allocations (the engine gathers relay
@@ -339,6 +370,7 @@ impl Transport {
                     event_tx,
                     driver_bitrate,
                     driver_high_profile,
+                    driver_video_codec,
                     driver_pacer_paused,
                 ) {
                     tracing::error!("transport driver exited with error: {e:?}");
@@ -358,6 +390,7 @@ impl Transport {
                 cmd_tx,
                 bitrate_bps,
                 negotiated_high_profile,
+                negotiated_video_codec,
                 pacer_paused,
             },
             event_rx,
@@ -416,6 +449,11 @@ impl Transport {
     /// Whether H.264 High Profile was negotiated for the active session.
     pub fn negotiated_h264_high_profile(&self) -> bool {
         self.sender.negotiated_h264_high_profile()
+    }
+
+    /// Video codec actually negotiated with the remote peer in SDP (host-side).
+    pub fn negotiated_video_codec(&self) -> VideoCodec {
+        self.sender.negotiated_video_codec()
     }
 
     /// Whether `rtci`'s pacer has temporarily paused the video source.

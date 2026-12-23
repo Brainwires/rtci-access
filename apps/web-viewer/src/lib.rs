@@ -958,10 +958,59 @@ fn wire_pc_callbacks(session: &Rc<Session>, app: &Rc<App>) {
     }
 }
 
+/// Probe browser video decode capabilities via `RTCRtpReceiver.getCapabilities("video")`
+/// so our `Hello` advertises H.265 (HEVC) on Safari/Chrome alongside H.264.
+fn browser_supported_codecs() -> Vec<i32> {
+    let mut codecs = Vec::new();
+    let mut has_hevc = false;
+    let mut has_av1 = false;
+    if let Ok(ctor) = js_sys::Reflect::get(&js_sys::global(), &"RTCRtpReceiver".into())
+        && let Ok(get_caps) = js_sys::Reflect::get(&ctor, &"getCapabilities".into())
+        && let Some(func) = get_caps.dyn_ref::<js_sys::Function>()
+        && let Ok(caps) = func.call1(&ctor, &"video".into())
+        && let Ok(list) = js_sys::Reflect::get(&caps, &"codecs".into())
+        && let Some(arr) = list.dyn_ref::<js_sys::Array>()
+    {
+        for i in 0..arr.length() {
+            let item = arr.get(i);
+            if let Ok(mime) = js_sys::Reflect::get(&item, &"mimeType".into())
+                && let Some(m) = mime.as_string()
+            {
+                if m.eq_ignore_ascii_case("video/H265") {
+                    has_hevc = true;
+                } else if m.eq_ignore_ascii_case("video/AV1") {
+                    has_av1 = true;
+                }
+            }
+        }
+    }
+    if has_hevc {
+        codecs.push(rmd_protocol::VideoCodec::H265 as i32);
+    }
+    codecs.push(rmd_protocol::VideoCodec::H264 as i32);
+    if has_av1 {
+        codecs.push(rmd_protocol::VideoCodec::Av1 as i32);
+    }
+    codecs
+}
+
+/// Build the web viewer's `Hello` envelope advertising its browser video decode codecs.
+fn viewer_hello() -> rmd_protocol::Envelope {
+    let mut env = rmd_protocol::hello(
+        "web-viewer",
+        rmd_protocol::Role::Viewer,
+        rmd_protocol::FEATURE_CLIENT_CURSOR,
+    );
+    if let Some(rmd_protocol::pb::envelope::Payload::Hello(h)) = env.payload.as_mut() {
+        h.supported_video_codecs = browser_supported_codecs();
+    }
+    env
+}
+
 /// On the control channel: send our `Hello` once open, then attach input, and
 /// log inbound control (HelloAck/pong/etc.).
 fn wire_data_channel(session: &Rc<Session>, dc: &RtcDataChannel) {
-    // Once open, send the protocol Hello (role=Viewer, supports H.264).
+    // Once open, send the protocol Hello (role=Viewer, advertising browser codecs).
     {
         let s = session.clone();
         let dc_open = dc.clone();
@@ -971,11 +1020,7 @@ fn wire_data_channel(session: &Rc<Session>, dc: &RtcDataChannel) {
                 // host has not proved its identity yet. Its signed ack is verified
                 // first (see the message handler below); the password follows only
                 // then, and input is attached only once the host accepted us.
-                let hello = rmd_protocol::hello(
-                    "web-viewer",
-                    rmd_protocol::Role::Viewer,
-                    rmd_protocol::FEATURE_CLIENT_CURSOR,
-                );
+                let hello = viewer_hello();
                 let _ = dc_open.send_with_u8_array(&rmd_protocol::encode(&hello));
                 *s.hello_sent.borrow_mut() = true;
                 web_sys::console::log_1(
@@ -1075,14 +1120,7 @@ fn wire_data_channel(session: &Rc<Session>, dc: &RtcDataChannel) {
                                 let remembered = s.password.borrow().clone();
                                 if let Some(pw) = remembered.filter(|_| !s.pw_auto_tried.get()) {
                                     s.pw_auto_tried.set(true);
-                                    let hello = rmd_protocol::with_password(
-                                        rmd_protocol::hello(
-                                            "web-viewer",
-                                            rmd_protocol::Role::Viewer,
-                                            rmd_protocol::FEATURE_CLIENT_CURSOR,
-                                        ),
-                                        pw,
-                                    );
+                                    let hello = rmd_protocol::with_password(viewer_hello(), pw);
                                     let _ =
                                         dc_msg.send_with_u8_array(&rmd_protocol::encode(&hello));
                                     set_status(&format!("checking password…{trust}"));
@@ -1150,6 +1188,38 @@ fn send_quality_from_dom(dc: &RtcDataChannel) {
         _ => rmd_protocol::QualityMode::Balanced,
     };
     let env = rmd_protocol::set_quality(max_bitrate_bps, max_fps, mode);
+    let _ = dc.send_with_u8_array(&rmd_protocol::encode(&env));
+}
+
+/// Read the user's Match Screen toggle state & viewport geometry off `#screen`'s
+/// `data-*` attributes and send a `MatchDisplay` control envelope to the host.
+fn send_match_display_from_dom(dc: &RtcDataChannel) {
+    if dc.ready_state() != web_sys::RtcDataChannelState::Open {
+        return;
+    }
+    let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("screen"))
+        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+    else {
+        return;
+    };
+    let ds = el.dataset();
+    let enabled = ds.get("matchEnabled").as_deref() == Some("1");
+    let width = ds
+        .get("matchWidth")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(1920);
+    let height = ds
+        .get("matchHeight")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(1080);
+    let hidpi = ds.get("matchHidpi").as_deref() == Some("1");
+    let refresh_hz = ds
+        .get("matchRefreshHz")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(60);
+    let env = rmd_protocol::match_display(enabled, width, height, hidpi, refresh_hz);
     let _ = dc.send_with_u8_array(&rmd_protocol::encode(&env));
 }
 
@@ -1853,6 +1923,18 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
                 cb_q.as_ref().unchecked_ref(),
             );
             cb_q.forget();
+
+            // Send live MatchDisplay updates when the user toggles Match Screen
+            // or resizes the browser viewport while Match Screen is active.
+            let dc_m = dc.clone();
+            let cb_m = Closure::<dyn FnMut(web_sys::Event)>::new(move |_e: web_sys::Event| {
+                send_match_display_from_dom(&dc_m);
+            });
+            let _ = d.add_event_listener_with_callback(
+                "rmd-match-display-change",
+                cb_m.as_ref().unchecked_ref(),
+            );
+            cb_m.forget();
         }
         if let Some(win) = web_sys::window() {
             let send_vh = send_viewport_hint_now.clone();

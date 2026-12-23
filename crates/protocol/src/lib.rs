@@ -22,9 +22,9 @@ pub mod pb {
 pub use pb::{
     AudioFrame, Bye, ClipboardKind, ClipboardUpdate, DisplayDescriptor, DisplayList, Envelope,
     FileAck, FileCancel, FileChunk, FileComplete, FileOffer, Hello, HelloAck, InputEvent, KeyEvent,
-    MouseButton, MouseMove, MouseScroll, Ping, Pong, ProofAlg, QualityMode, RequestKeyframe, Role,
-    SelectDisplay, SetQuality, SetZoom, VideoCodec, ViewOnly, ViewportHint, ViewportTile, envelope,
-    input_event,
+    MatchDisplay, MouseButton, MouseMove, MouseScroll, Ping, Pong, ProofAlg, QualityMode,
+    RequestKeyframe, Role, SelectDisplay, SetQuality, SetZoom, VideoCodec, ViewOnly, ViewportHint,
+    ViewportTile, envelope, input_event,
 };
 
 /// Protocol major version. **Incompatible across mismatches** — bump only on a
@@ -48,8 +48,10 @@ pub const PROTOCOL_MAJOR: u32 = 1;
 /// MINOR 9 added the crisp zoomed-viewport overlay (`ViewportHint` /
 ///   `ViewportTile`, backward-compatible additive oneof tags);
 /// MINOR 10 added live viewer-driven bandwidth/latency control (`SetQuality`,
-///   backward-compatible additive oneof tag).
-pub const PROTOCOL_MINOR: u32 = 10;
+///   backward-compatible additive oneof tag);
+/// MINOR 11 added hardware HEVC (`VideoCodec::H265`) and viewer-matched virtual
+///   displays (`MatchDisplay`, backward-compatible additive oneof tag).
+pub const PROTOCOL_MINOR: u32 = 11;
 
 /// Errors from encoding/decoding or handshake validation.
 #[derive(Debug, thiserror::Error)]
@@ -385,6 +387,24 @@ pub fn set_quality(max_bitrate_bps: u32, max_fps: u32, mode: QualityMode) -> Env
     }))
 }
 
+/// Viewer → host: enable/resize or disable a host-side virtual display matched
+/// to the viewer's viewport dimensions and HiDPI density.
+pub fn match_display(
+    enabled: bool,
+    width: u32,
+    height: u32,
+    hidpi: bool,
+    refresh_hz: u32,
+) -> Envelope {
+    envelope(pb::envelope::Payload::MatchDisplay(MatchDisplay {
+        enabled,
+        width,
+        height,
+        hidpi,
+        refresh_hz,
+    }))
+}
+
 /// Viewer → host: report the locally-zoomed visible sub-region of the screen
 /// (normalized `[0,1]`) so the host can send crisp lossless PNG tiles when the
 /// region settles. Passing `w <= 0 || h <= 0 || (w >= 0.95 && h >= 0.95)`
@@ -681,6 +701,33 @@ mod tests {
                 assert_eq!(q.max_bitrate_bps, 1_500_000);
                 assert_eq!(q.max_fps, 20);
                 assert_eq!(QualityMode::try_from(q.mode), Ok(QualityMode::Responsive));
+            }
+            other => panic!("wrong payload: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn match_display_and_h265_roundtrip() {
+        let env = match_display(true, 1728, 1117, true, 60);
+        let decoded = decode(&encode(&env)).unwrap();
+        assert_eq!(decoded.protocol_major, PROTOCOL_MAJOR);
+        assert_eq!(decoded.protocol_minor, PROTOCOL_MINOR);
+        match decoded.payload.unwrap() {
+            pb::envelope::Payload::MatchDisplay(m) => {
+                assert!(m.enabled);
+                assert_eq!(m.width, 1728);
+                assert_eq!(m.height, 1117);
+                assert!(m.hidpi);
+                assert_eq!(m.refresh_hz, 60);
+            }
+            other => panic!("wrong payload: {other:?}"),
+        }
+
+        let ack = hello_ack_ok("mac", 0, VideoCodec::H265);
+        let decoded_ack = decode(&encode(&ack)).unwrap();
+        match decoded_ack.payload.unwrap() {
+            pb::envelope::Payload::HelloAck(a) => {
+                assert_eq!(VideoCodec::try_from(a.video_codec), Ok(VideoCodec::H265));
             }
             other => panic!("wrong payload: {other:?}"),
         }
