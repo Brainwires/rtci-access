@@ -4,6 +4,29 @@ All notable changes to RTCI Access (formerly ReachMyDevice). Format loosely foll
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-23
+
+### Added
+- **Native Windows `x86_64` host (`rtci-accessd.exe` / `rmdd.exe`)**: DXGI Desktop Duplication
+  with GDI `BitBlt` fallback, Win32 `SendInput` with PS/2 Set-1 scancodes, `SetConsoleMode`
+  password masking, `%APPDATA%\rmd` config directory, `schtasks` service commands, zero-admin
+  PowerShell installer (`deploy/release/install.ps1` + `/install.ps1` route), and
+  `deploy/release/build-windows.sh`.
+
+### Changed
+- **Upgraded to `rtci 1.3.0`**: bumped `rtci`, `rtci-dtls`, `rtci-stream-driver`, `rtci-capture`,
+  `rtci-audio`, and `rtci-video` across the root workspace, `fuzz/`, and `apps/web-viewer/`
+  lockfiles to `1.3.0`.
+- **Migrated to `github.com/rtci-dev/rtci-access`**: updated release scripts and installers to
+  the `rtci-dev` organization and updated `deploy/release/build-{macos,linux}.sh` for the
+  `rtci-accessd` / `rtci-access` binary names while preserving `rmdd` / `rmd` CLI aliases.
+
+### Fixed
+- **macOS `NSPasteboard` crash & thread leak (`crates/session/src/clipboard.rs`)**: serialized
+  OS clipboard access across sessions (`OS_CLIPBOARD_LOCK`) and exited the polling thread cleanly
+  when the session channel disconnects, preventing `EXC_BAD_ACCESS` inside AppKit
+  `-[NSPasteboard _updateTypeCacheIfNeeded]` on rapid host reconnects.
+
 ## [0.11.0] - 2026-12-14
 
 ### Changed
