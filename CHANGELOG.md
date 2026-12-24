@@ -4,6 +4,33 @@ All notable changes to RTCI Access (formerly ReachMyDevice). Format loosely foll
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-24
+
+### Added
+- **Linux Hyprland/Sway virtual displays**: headless virtual output management (`hyprctl` /
+  `swaymsg`) integrated with `MatchDisplay` and `rtci-accessd display list|add` alongside macOS
+  `CGVirtualDisplay` (#67).
+- **1-click web-viewer audio toggle & 60 Hz Web Gamepad API forwarding** (protocol MINOR 12):
+  browser viewer toolbar audio mute/unmute control and 60 Hz `GamepadState` input forwarding
+  over the control DataChannel (#67).
+- **Upstream multi-node `TurnPool` in `rmd-rendezvous`**: thread-safe (`RwLock`) TURN edge
+  registry with `RMD_TURN_NODES` JSON/CSV static seeding, dynamic heartbeat registration and
+  automatic stale-node eviction, region-aware weighted least-loaded selection with fair
+  round-robin tie-breaking, `turns:` TLS emission, and seamless fallback to single-TURN
+  `AppState` config (#68).
+- **Native PowerShell Windows release script (`deploy/release/build-windows.ps1`)**: produces
+  `rmd-<ver>-windows-<arch>.zip`, raw `rtci-accessd`/`rmdd` executables, `install.ps1`,
+  `SHA256SUMS-windows-<arch>`, and detached `.minisig` signatures matching `install.ps1` and
+  `common.sh` (#68).
+
+### Changed
+- **Post-rename release packaging scripts**: updated `deploy/release/build-{macos,linux}.sh`,
+  `deploy/release/check-release.sh`, `deploy/release/notarize-published.sh`, and
+  `deploy/install-host.sh` to ship primary `rtci-accessd` / `rtci-access` /
+  `rtci-access-rendezvous` binaries with `rmdd` / `rmd` compatibility symlinks (#68).
+- **Self-hosted Fleet CI**: routed GitHub Actions workflows through self-hosted Fleet
+  `pick-runners` (#67).
+
 ## [0.12.0] - 2026-12-24
 
 ### Added
