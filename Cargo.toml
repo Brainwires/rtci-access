@@ -19,7 +19,7 @@ members = [
 exclude = ["apps/web-viewer"]
 
 [workspace.package]
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 rust-version = "1.89"
 # Relicensed from "MIT OR Apache-2.0" at 0.2.16: internal/commercial self-hosting
@@ -64,11 +64,12 @@ rtci-video = { version = "1.3.0", default-features = false }
 # can inject a paid policy when composing the server (see apps/rendezvous).
 rmd-entitlement = { path = "crates/entitlement" }
 
-# Fast, small release binaries; keep debug symbols off the hot path.
+# Fast, small release binaries; strip symbols for lean distribution binaries.
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+strip = "symbols"
 
 # The spike measures latency; a lightly-optimized dev profile keeps it honest
 # without paying full release build times during iteration.

@@ -29,6 +29,7 @@ pub mod signal;
 pub mod tls;
 pub mod viewer;
 pub mod viewport;
+pub mod virtual_display;
 #[cfg(target_os = "windows")]
 pub mod win_capture;
 

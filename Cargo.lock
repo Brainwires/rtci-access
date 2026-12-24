@@ -5589,23 +5589,28 @@ dependencies = [
 
 [[package]]
 name = "rmd-entitlement"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "rmd-host"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
+ "futures",
+ "getrandom 0.2.17",
+ "hex",
  "libc",
  "rmd-input",
  "rmd-protocol",
  "rmd-session",
  "rmd-transport",
  "rtci-capture",
+ "serde_json",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
  "tray-icon",
@@ -5615,7 +5620,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-input"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "core-foundation 0.10.1",
@@ -5630,7 +5635,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-ipc"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "postcard",
@@ -5640,7 +5645,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-protocol"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "bytes",
  "ed25519-dalek",
@@ -5654,7 +5659,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-rendezvous"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -5684,13 +5689,14 @@ dependencies = [
 
 [[package]]
 name = "rmd-session"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "arboard",
  "argon2",
  "base64 0.22.1",
  "bytes",
+ "cc",
  "chacha20poly1305",
  "cpal",
  "ed25519-dalek",
@@ -5733,7 +5739,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-signal-dev"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -5745,7 +5751,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-transport"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5763,7 +5769,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-viewer"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "bytemuck",

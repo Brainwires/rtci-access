@@ -34,6 +34,11 @@ rmd-input.workspace = true
 rmd-transport.workspace = true
 # `signal`: SIGTERM/SIGINT handler that releases the TURN allocation before exit.
 tokio = { workspace = true, features = ["signal"] }
+tokio-tungstenite = "0.29"
+futures.workspace = true
+serde_json.workspace = true
+getrandom = "0.2"
+hex = "0.4"
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

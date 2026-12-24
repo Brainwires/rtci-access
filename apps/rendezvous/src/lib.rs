@@ -99,9 +99,11 @@ pub fn router_with(state: AppState, extra: Router) -> Router {
         // straight to `/app/`.
         .route("/", get(root))
         .route("/health", get(health))
-        // The `curl -fsSL <origin>/install.sh | sh` and `irm <origin>/install.ps1 | iex` one-liners.
+        // The `curl -fsSL <origin>/install.sh | sh`, `irm <origin>/install.ps1 | iex`,
+        // and AI-agent `SKILL.md` instructions.
         .route("/install.sh", get(install_script))
         .route("/install.ps1", get(install_ps1_script))
+        .route("/SKILL.md", get(skill_markdown))
         .route("/api/register", post(api::register_user))
         // Password sign-in → opaque session token (parallels passkey login), so the
         // console holds a session bearer no matter how the user signed in.
@@ -301,6 +303,18 @@ async fn install_ps1_script() -> impl IntoResponse {
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_else(|| include_str!("../../../deploy/release/install.ps1").to_string());
     ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body)
+}
+
+/// Serve the AI-agent `SKILL.md` instructions (`curl -fsSL <origin>/SKILL.md`).
+async fn skill_markdown() -> impl IntoResponse {
+    let body = std::env::var("RMD_SKILL_MD")
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_else(|| include_str!("../../../SKILL.md").to_string());
+    (
+        [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
+        body,
+    )
 }
 
 /// Placeholder when the web-viewer bundle wasn't built into this deployment.

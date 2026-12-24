@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+mod direct;
 mod register;
 mod service;
 
@@ -1383,18 +1384,228 @@ fn which(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Video codec from `RMD_CODEC` (`h264` default, or `av1`). AV1 is the pure-Rust
-/// rav1e encoder for browser viewers and requires the host built with
-/// `--features av1`; otherwise encoder init fails with a clear message.
+/// Video codec from `RMD_CODEC` (`auto` default, `h265`/`hevc`, `h264`, or `av1`).
+/// In `auto` mode, hosts with hardware HEVC advertise H.265 first with automatic
+/// SDP fallback to H.264 High/Baseline so HEVC browsers (Safari/Chrome) upgrade
+/// seamlessly while Firefox and native H.264 viewers fall back to H.264.
 fn video_codec_from_env() -> rmd_session::codec::VideoCodec {
-    match std::env::var("RMD_CODEC")
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
+    parse_video_codec(std::env::var("RMD_CODEC").ok().as_deref())
+}
+
+fn parse_video_codec(raw: Option<&str>) -> rmd_session::codec::VideoCodec {
+    match raw.unwrap_or("auto").trim().to_ascii_lowercase().as_str() {
         "av1" => rmd_session::codec::VideoCodec::Av1,
-        _ => rmd_session::codec::VideoCodec::H264,
+        "h264" => rmd_session::codec::VideoCodec::H264,
+        "h265" | "hevc" => rmd_session::codec::VideoCodec::H265,
+        _ => {
+            if rmd_session::codec::has_hardware_hevc() {
+                rmd_session::codec::VideoCodec::H265
+            } else {
+                rmd_session::codec::VideoCodec::H264
+            }
+        }
     }
+}
+
+/// Handle `rtci-accessd display list` and `rtci-accessd display add ...`.
+fn run_display_command(args: &[String]) -> anyhow::Result<()> {
+    match args.get(1).map(String::as_str) {
+        Some("list") | None => {
+            #[cfg(target_os = "windows")]
+            let displays = rmd_session::win_capture::list_displays()?;
+            #[cfg(not(target_os = "windows"))]
+            let displays = rtci_capture::list_displays()?;
+            if displays.is_empty() {
+                println!("No active displays detected.");
+            } else {
+                for d in displays {
+                    println!("  [{}] {}x{}", d.index, d.width, d.height);
+                }
+            }
+            println!(
+                "Virtual display creation supported: {}",
+                if rmd_session::virtual_display::is_supported() {
+                    "yes (CGVirtualDisplay)"
+                } else {
+                    "no on this OS (use setup-linux display on Linux)"
+                }
+            );
+            Ok(())
+        }
+        Some("add") => {
+            let mut width = 1920u32;
+            let mut height = 1080u32;
+            let mut hidpi = false;
+            let mut fps = 60u32;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--width" | "-w" => {
+                        i += 1;
+                        width = args
+                            .get(i)
+                            .and_then(|v| v.parse().ok())
+                            .ok_or_else(|| anyhow::anyhow!("--width requires a pixel integer"))?;
+                    }
+                    "--height" | "-h" => {
+                        i += 1;
+                        height = args
+                            .get(i)
+                            .and_then(|v| v.parse().ok())
+                            .ok_or_else(|| anyhow::anyhow!("--height requires a pixel integer"))?;
+                    }
+                    "--fps" => {
+                        i += 1;
+                        fps = args
+                            .get(i)
+                            .and_then(|v| v.parse().ok())
+                            .ok_or_else(|| anyhow::anyhow!("--fps requires an integer"))?;
+                    }
+                    "--hidpi" => hidpi = true,
+                    other => anyhow::bail!("unknown display add flag '{other}'"),
+                }
+                i += 1;
+            }
+            let spec = rmd_session::virtual_display::VirtualDisplaySpec {
+                width,
+                height,
+                hidpi,
+                refresh_hz: fps,
+            }
+            .sanitized();
+            let vd =
+                rmd_session::virtual_display::VirtualDisplay::create("RTCI Virtual Display", spec)?;
+            println!(
+                "Created virtual display id={} ({}x{} @ {} Hz, hidpi={}). Press Ctrl-C to remove it.",
+                vd.display_id(),
+                spec.width,
+                spec.height,
+                spec.refresh_hz,
+                spec.hidpi
+            );
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+        Some(other) => anyhow::bail!("unknown display subcommand '{other}' (expected list | add)"),
+    }
+}
+
+/// Handle `rtci-accessd direct [--port 7443] [--bind 0.0.0.0] [--password <pw>] [--codec auto|h265|h264] [--fps 60] [--web-dir <dir>]`.
+fn run_direct_command(args: &[String]) -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    let mut bind: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+    let mut port: u16 = 7443;
+    let mut password: Option<String> = None;
+    let mut web_dir: Option<std::path::PathBuf> = None;
+    let mut codec_override: Option<String> = None;
+    let mut fps: u32 = env_or("RMD_FPS", 60);
+    let mut bitrate_bps: u32 = env_or("RMD_BITRATE", 20_000_000);
+    let mut width: u32 = env_or("RMD_WIDTH", 2560);
+    let mut height: u32 = env_or("RMD_HEIGHT", 1440);
+    let mut display_index: usize = env_or("RMD_DISPLAY", 0);
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" | "-p" => {
+                i += 1;
+                port = args
+                    .get(i)
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| anyhow::anyhow!("--port requires a port number"))?;
+            }
+            "--bind" => {
+                i += 1;
+                bind = args
+                    .get(i)
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| anyhow::anyhow!("--bind requires an IP address"))?;
+            }
+            "--password" => {
+                i += 1;
+                password = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("--password requires a value"))?
+                        .clone(),
+                );
+            }
+            "--codec" => {
+                i += 1;
+                codec_override = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("--codec requires auto|h265|h264|av1"))?
+                        .clone(),
+                );
+            }
+            "--fps" => {
+                i += 1;
+                fps = args
+                    .get(i)
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| anyhow::anyhow!("--fps requires an integer"))?;
+            }
+            "--bitrate" => {
+                i += 1;
+                bitrate_bps = args
+                    .get(i)
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| anyhow::anyhow!("--bitrate requires bits/sec integer"))?;
+            }
+            "--width" => {
+                i += 1;
+                width = args
+                    .get(i)
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| anyhow::anyhow!("--width requires a pixel integer"))?;
+            }
+            "--height" => {
+                i += 1;
+                height = args
+                    .get(i)
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| anyhow::anyhow!("--height requires a pixel integer"))?;
+            }
+            "--display" => {
+                i += 1;
+                display_index = args
+                    .get(i)
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| anyhow::anyhow!("--display requires an index"))?;
+            }
+            "--web-dir" => {
+                i += 1;
+                web_dir = Some(std::path::PathBuf::from(args.get(i).ok_or_else(|| {
+                    anyhow::anyhow!("--web-dir requires a directory path")
+                })?));
+            }
+            other => anyhow::bail!("unknown direct flag '{other}'"),
+        }
+        i += 1;
+    }
+
+    let video_codec = match codec_override.as_deref() {
+        Some(c) => parse_video_codec(Some(c)),
+        None => video_codec_from_env(),
+    };
+
+    direct::run(direct::DirectOptions {
+        bind,
+        port,
+        password,
+        web_dir,
+        video_codec,
+        width,
+        height,
+        fps,
+        bitrate_bps,
+        display_index,
+    })
 }
 
 /// Build the signaling backend: rendezvous WebSocket if configured, else LAN relay.
@@ -1452,6 +1663,9 @@ fn main() -> anyhow::Result<()> {
                     "rtci-accessd {} — RTCI Access host agent (daemon)\n\n\
                      Commands:\n  \
                      rmdd                 start the host\n  \
+                     rmdd direct          zero-account Direct LAN / Tailscale mode with QR code\n  \
+                     rmdd display list    list active displays & virtual display support\n  \
+                     rmdd display add     create a temporary macOS HiDPI virtual display\n  \
                      rmdd set <k> <v>     store a secret setting (encrypted at rest)\n  \
                      rmdd unset <k>       remove a setting\n  \
                      rmdd list            list setting keys (values never printed)\n  \
@@ -1481,7 +1695,7 @@ fn main() -> anyhow::Result<()> {
                      Env (override the store):\n  \
                      RMD_RENDEZVOUS_URL  wss://<host>/ws (rendezvous signaling)\n  \
                      RMD_NAME            device name (default: hostname)\n  \
-                     RMD_CODEC           h264 (default) | av1\n  \
+                     RMD_CODEC           auto (H.265 w/ H.264 fallback) | h265 | h264 | av1\n  \
                      RMD_ICE             STUN/TURN URL(s)\n\n\
                      Note: `set password` / `set token` without a value read it from \
                      stdin (prompting on a terminal), keeping the secret out of shell \
@@ -1499,6 +1713,14 @@ fn main() -> anyhow::Result<()> {
     // Settings subcommands (`rmdd set|unset|list …`) run and exit before any
     // session setup, like the flags above.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `rmdd direct`: zero-account LAN / Tailscale direct WebRTC + QR code.
+    if args.first().map(String::as_str) == Some("direct") {
+        return run_direct_command(&args);
+    }
+    // `rmdd display list|add`: inspect or create virtual displays.
+    if args.first().map(String::as_str) == Some("display") {
+        return run_display_command(&args);
+    }
     if matches!(
         args.first().map(String::as_str),
         Some("set") | Some("unset") | Some("list")

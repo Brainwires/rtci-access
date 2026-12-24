@@ -107,6 +107,7 @@
   button.danger{background:transparent;color:var(--err);border:1px solid var(--border);}
   button.sm{padding:6px 10px;font-size:12.5px;} button:disabled{opacity:.5;cursor:default;}
   .iconbtn{width:34px;height:34px;padding:0;display:inline-grid;place-items:center;border-radius:9px;}
+  .iconbtn.active{background:var(--accent);color:#fff;border-color:var(--accent);}
   .iconbtn svg{display:block;}
   .err{color:var(--err);font-size:13px;min-height:18px;margin-top:10px;}
   .row{display:flex;gap:10px;align-items:center;margin-top:16px;flex-wrap:wrap;}
@@ -348,6 +349,9 @@
   <div id="bar" class="idle hidden">
     <div class="brand"><div class="logo">RTCI</div><strong>RTCI Access</strong></div>
     <span id="barStatus" role="status" aria-live="polite"><span class="status-dot"></span><span class="status-label">Idle</span></span><div class="sp"></div>
+    <button id="match-display" class="iconbtn ghost rotc" title="Match Screen (virtual display)" aria-label="Match Screen" style="display:none">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/><polyline points="7 8 7 6 9 6"/><polyline points="17 12 17 14 15 14"/></svg>
+    </button>
     <button id="kbd-toggle" class="iconbtn ghost rotc" title="Keyboard" style="display:none">
       <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M10 13h4"/><path d="M8 16.5h8"/></svg>
     </button>
@@ -406,7 +410,7 @@
     </div>
     <div class="setcol">
       <div class="sethead"><div class="setname">Max bitrate</div><span class="setval" id="qbrval">2.5 Mbps</span></div>
-      <input type="range" class="qrange" id="qbr" min="0" max="8" step="1" value="4" aria-label="Max video bitrate">
+      <input type="range" class="qrange" id="qbr" min="0" max="10" step="1" value="4" aria-label="Max video bitrate">
       <div class="setdesc">Caps the host encoder &amp; congestion controller so video can't saturate your uplink.</div>
     </div>
     <div class="setrow">
@@ -416,6 +420,7 @@
         <button data-f="20">20</button>
         <button data-f="30">30</button>
         <button data-f="60">60</button>
+        <button data-f="120">120</button>
         <button data-f="0">Auto</button>
       </div>
     </div>
@@ -526,6 +531,30 @@
     rotBtn.onclick=()=>{ rot=(rot+1)%4; applyRot(); };
     applyRot();
 
+    // 1-click Match Screen (host-side virtual display matched to this viewport).
+    const matchBtn=$('match-display'); matchBtn.style.display='';
+    let matchActive=false, matchResizeTimer=null;
+    const syncMatchDataset=(notify)=>{
+      const vw=Math.max(640, Math.round(window.innerWidth));
+      const vh=Math.max(480, Math.round(window.innerHeight - ($('bar').offsetHeight||50)));
+      const swapped=(rot===1||rot===3);
+      vid.dataset.matchEnabled=matchActive?'1':'0';
+      vid.dataset.matchWidth=String(swapped?vh:vw);
+      vid.dataset.matchHeight=String(swapped?vw:vh);
+      vid.dataset.matchHidpi=(window.devicePixelRatio>=1.5)?'1':'0';
+      vid.dataset.matchRefreshHz=String(qual.maxFps>=120?120:60);
+      matchBtn.classList.toggle('active', matchActive);
+      matchBtn.title=matchActive?'Match Screen active — click to restore physical display':'Match Screen (virtual display)';
+      if(notify) document.dispatchEvent(new CustomEvent('rmd-match-display-change'));
+    };
+    matchBtn.onclick=()=>{ matchActive=!matchActive; syncMatchDataset(true); };
+    window.addEventListener('resize',()=>{
+      if(!matchActive) return;
+      clearTimeout(matchResizeTimer);
+      matchResizeTimer=setTimeout(()=>syncMatchDataset(true), 250);
+    });
+    syncMatchDataset(false);
+
     // Drag-select trigger, user-selectable and persisted (now lives in Settings).
     // The WASM input handler reads `data-dragmode` off the video (like data-rot) to
     // decide how a text-selection drag is armed: a long-press, or a double-tap-and-
@@ -536,7 +565,7 @@
     applyDragMode();
     // ---- Settings modal (bandwidth/latency balance + drag-select + leave confirm) ----
     const QUAL_KEY='rmd_quality_v2';
-    const BR_STEPS=[500_000,1_000_000,1_500_000,2_000_000,2_500_000,4_000_000,6_000_000,8_000_000,0];
+    const BR_STEPS=[500_000,1_000_000,1_500_000,2_000_000,2_500_000,4_000_000,6_000_000,8_000_000,12_000_000,20_000_000,0];
     const Q_PRESETS={
       responsive:{mode:'responsive',maxBitrateBps:2_500_000,maxFps:60,
         label:'Responsive',desc:'Fastest input & fluid 60 fps updates (720p · 2.5 Mbps · low-latency encode, pauses zoomed PNG bursts).'},
@@ -610,11 +639,13 @@
       if(!pc||typeof pc.getStats!=='function'){ $('qstatsval').textContent='Not connected'; return; }
       try{
         const rep=await pc.getStats();
-        let bytes=0, ts=0, fps=null, rttMs=null, bufMs=null, jbd=0, jbe=0;
+        let bytes=0, ts=0, fps=null, rttMs=null, bufMs=null, jbd=0, jbe=0, codecId=null, codecs={};
         rep.forEach(r=>{
+          if(r.type==='codec'&&r.id&&r.mimeType) codecs[r.id]=r.mimeType.replace(/^video\//i,'');
           if(r.type==='inbound-rtp'&&r.kind==='video'){
             bytes=r.bytesReceived||0; ts=r.timestamp||0;
             jbd=r.jitterBufferDelay||0; jbe=r.jitterBufferEmittedCount||0;
+            if(r.codecId) codecId=r.codecId;
             if(typeof r.framesPerSecond==='number') fps=Math.round(r.framesPerSecond);
           }
           if(r.type==='candidate-pair'&&(r.nominated||r.state==='succeeded')&&typeof r.currentRoundTripTime==='number'){
@@ -630,7 +661,9 @@
           bufMs=Math.round(((jbd-prevJbd)/(jbe-prevJbe))*1000);
         }
         prevBytes=bytes; prevTs=ts; prevJbd=jbd; prevJbe=jbe;
-        const parts=[brTxt];
+        const parts=[];
+        if(codecId&&codecs[codecId]) parts.push(codecs[codecId]);
+        parts.push(brTxt);
         if(fps!==null) parts.push(fps+' fps');
         if(rttMs!==null) parts.push(rttMs+' ms RTT');
         if(bufMs!==null) parts.push(bufMs+' ms buf');

@@ -79,11 +79,13 @@ fn the_hosts_offer_writes_its_bundle_only_sections_in_the_form_browsers_accept()
     };
     let bitrate = Arc::new(AtomicU32::new(config.video_bitrate_bps));
     let high_profile = Arc::new(AtomicBool::new(false));
+    let video_codec = Arc::new(AtomicU8::new(config.video_codec.to_u8()));
     let pacer_paused = Arc::new(AtomicBool::new(false));
     let (mut pc, _state) = host_session(
         &config,
         &bitrate,
         &high_profile,
+        &video_codec,
         &pacer_paused,
         Instant::now(),
     )
@@ -124,11 +126,13 @@ fn the_hosts_offer_advertises_h264_high_and_baseline_profiles() {
         };
         let bitrate = Arc::new(AtomicU32::new(config.video_bitrate_bps));
         let high_profile = Arc::new(AtomicBool::new(false));
+        let negotiated_codec = Arc::new(AtomicU8::new(config.video_codec.to_u8()));
         let pacer_paused = Arc::new(AtomicBool::new(false));
         let (mut pc, _state) = host_session(
             &config,
             &bitrate,
             &high_profile,
+            &negotiated_codec,
             &pacer_paused,
             Instant::now(),
         )
@@ -169,6 +173,193 @@ fn the_hosts_offer_advertises_h264_high_and_baseline_profiles() {
         !av1_sdp.contains("H264/90000"),
         "AV1 offer must not list H.264:\n{av1_sdp}"
     );
+
+    let hevc_sdp = mk(VideoCodec::H265);
+    assert!(
+        hevc_sdp.contains("a=rtpmap:104 H265/90000"),
+        "expected H.265 on PT 104:\n{hevc_sdp}"
+    );
+    assert!(
+        hevc_sdp.contains("a=rtpmap:102 H264/90000"),
+        "expected H.264 High fallback on PT 102:\n{hevc_sdp}"
+    );
+    assert!(
+        hevc_sdp.contains(PLAYOUT_DELAY_URI),
+        "expected playout-delay RTP header extension in offer:\n{hevc_sdp}"
+    );
+    let m_video_hevc = hevc_sdp
+        .lines()
+        .find(|l| l.starts_with("m=video "))
+        .expect("m=video line");
+    let pos_104 = m_video_hevc.find(" 104").expect("PT 104 in m=video");
+    let pos_102 = m_video_hevc.find(" 102").expect("PT 102 in m=video");
+    assert!(
+        pos_104 < pos_102,
+        "H.265 (104) must be offered ahead of H.264 High (102): {m_video_hevc}"
+    );
+}
+
+#[test]
+fn playout_delay_adapts_to_rtt_with_zero_on_lan() {
+    assert_eq!(
+        playout_delay_for_rtt_ms(None),
+        PlayoutDelayExtension {
+            min_delay: 0,
+            max_delay: 0
+        }
+    );
+    assert_eq!(
+        playout_delay_for_rtt_ms(Some(1.2)),
+        PlayoutDelayExtension {
+            min_delay: 0,
+            max_delay: 0
+        }
+    );
+    assert_eq!(
+        playout_delay_for_rtt_ms(Some(8.0)),
+        PlayoutDelayExtension {
+            min_delay: 0,
+            max_delay: 2
+        }
+    );
+    assert_eq!(
+        playout_delay_for_rtt_ms(Some(35.0)),
+        PlayoutDelayExtension {
+            min_delay: 0,
+            max_delay: 10
+        }
+    );
+}
+
+#[test]
+fn hevc_host_negotiates_hevc_with_hevc_viewer_and_falls_back_to_h264() {
+    let now = Instant::now();
+    let host_cfg = TransportConfig {
+        role: TransportRole::Host,
+        ice_servers: vec![],
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        video_bitrate_bps: 8_000_000,
+        video_codec: VideoCodec::H265,
+        require_post_quantum: false,
+    };
+
+    // 1. H.264-only native viewer -> host falls back to H.264 High (PT 102) and
+    //    swaps its packetizer + negotiated_video_codec to H264.
+    {
+        let h_br = Arc::new(AtomicU32::new(host_cfg.video_bitrate_bps));
+        let h_hp = Arc::new(AtomicBool::new(false));
+        let h_vc = Arc::new(AtomicU8::new(VideoCodec::H265.to_u8()));
+        let h_pp = Arc::new(AtomicBool::new(false));
+        let (mut hpc, mut hstate) =
+            host_session(&host_cfg, &h_br, &h_hp, &h_vc, &h_pp, now).unwrap();
+        let offer = hpc.create_offer(None).unwrap();
+        hpc.set_local_description(now, offer.clone()).unwrap();
+
+        let viewer_cfg = TransportConfig {
+            role: TransportRole::Viewer,
+            video_codec: VideoCodec::H264,
+            ..host_cfg.clone()
+        };
+        let v_br = Arc::new(AtomicU32::new(viewer_cfg.video_bitrate_bps));
+        let v_hp = Arc::new(AtomicBool::new(false));
+        let v_vc = Arc::new(AtomicU8::new(VideoCodec::H264.to_u8()));
+        let v_pp = Arc::new(AtomicBool::new(false));
+        let (mut vpc, _vstate) =
+            viewer_session(&viewer_cfg, &v_br, &v_hp, &v_vc, &v_pp, now).unwrap();
+        vpc.set_remote_description(now, offer).unwrap();
+        let answer = vpc.create_answer(None).unwrap();
+        vpc.set_local_description(now, answer.clone()).unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        apply_signal(
+            &mut hpc,
+            now,
+            &tx,
+            &mut hstate,
+            SignalMsg::Answer(serde_json::to_string(&answer).unwrap()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            VideoCodec::from_u8(h_vc.load(Ordering::Relaxed)),
+            VideoCodec::H264
+        );
+        assert!(h_hp.load(Ordering::Relaxed));
+        assert_eq!(hstate.video.as_ref().unwrap().codec, VideoCodec::H264);
+        assert_eq!(
+            hstate.video.as_ref().unwrap().payload_type,
+            H264_HIGH_PAYLOAD_TYPE
+        );
+    }
+
+    // 2. HEVC-capable browser viewer -> host negotiates H.265 (PT 104).
+    {
+        let h_br = Arc::new(AtomicU32::new(host_cfg.video_bitrate_bps));
+        let h_hp = Arc::new(AtomicBool::new(false));
+        let h_vc = Arc::new(AtomicU8::new(VideoCodec::H265.to_u8()));
+        let h_pp = Arc::new(AtomicBool::new(false));
+        let (mut hpc, mut hstate) =
+            host_session(&host_cfg, &h_br, &h_hp, &h_vc, &h_pp, now).unwrap();
+        let offer = hpc.create_offer(None).unwrap();
+        hpc.set_local_description(now, offer.clone()).unwrap();
+
+        let mut v_me = MediaEngine::default();
+        for c in video_codecs(VideoCodec::H265) {
+            v_me.register_codec(c, RtpCodecKind::Video).unwrap();
+        }
+        v_me.register_header_extension(
+            RTCRtpHeaderExtensionCapability {
+                uri: PLAYOUT_DELAY_URI.to_owned(),
+            },
+            RtpCodecKind::Video,
+            None,
+        )
+        .unwrap();
+        let (reg, _) =
+            register_default_interceptors_with_handles(Registry::new(), &mut v_me).unwrap();
+        let mut vpc = RTCPeerConnectionBuilder::new()
+            .with_configuration(
+                RTCConfigurationBuilder::new()
+                    .with_bundle_policy(BUNDLE_POLICY)
+                    .build(),
+            )
+            .with_setting_engine(app_engine_policy(SettingEngineBuilder::new()).build())
+            .with_media_engine(v_me)
+            .with_interceptor_registry(reg)
+            .build(now)
+            .unwrap();
+        vpc.add_transceiver_from_kind(RtpCodecKind::Video, Some(RTCRtpTransceiverInit::recvonly()))
+            .unwrap();
+        vpc.set_remote_description(now, offer).unwrap();
+        let answer = vpc.create_answer(None).unwrap();
+        assert!(
+            answer.sdp.contains(PLAYOUT_DELAY_URI),
+            "answer must negotiate playout-delay extension:\n{}",
+            answer.sdp
+        );
+        vpc.set_local_description(now, answer.clone()).unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        apply_signal(
+            &mut hpc,
+            now,
+            &tx,
+            &mut hstate,
+            SignalMsg::Answer(serde_json::to_string(&answer).unwrap()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            VideoCodec::from_u8(h_vc.load(Ordering::Relaxed)),
+            VideoCodec::H265
+        );
+        assert!(!h_hp.load(Ordering::Relaxed));
+        assert_eq!(hstate.video.as_ref().unwrap().codec, VideoCodec::H265);
+        assert_eq!(
+            hstate.video.as_ref().unwrap().payload_type,
+            H265_PAYLOAD_TYPE
+        );
+    }
 }
 
 /// Build a legacy Baseline-only viewer peer connection (pre-High-Profile viewer
@@ -226,7 +417,10 @@ fn legacy_baseline_viewer_session(
         default_bitrate_bps: bitrate_bps.load(Ordering::Relaxed),
         max_bitrate_bps: bitrate_bps.load(Ordering::Relaxed),
         negotiated_high_profile: negotiated_high_profile.clone(),
+        negotiated_video_codec: Arc::new(AtomicU8::new(VideoCodec::H264.to_u8())),
         pacer_paused: Arc::new(AtomicBool::new(false)),
+        playout_delay: playout_delay_for_rtt_ms(None),
+        last_rtt_poll: None,
         last_pacer_discard_kf: None,
         is_host: false,
         negotiated_once: false,
@@ -260,15 +454,19 @@ fn host_negotiates_high_with_modern_viewer_and_falls_back_to_baseline_with_legac
     {
         let h_br = Arc::new(AtomicU32::new(host_cfg.video_bitrate_bps));
         let h_hp = Arc::new(AtomicBool::new(false));
+        let h_vc = Arc::new(AtomicU8::new(host_cfg.video_codec.to_u8()));
         let h_pp = Arc::new(AtomicBool::new(false));
-        let (mut hpc, mut hstate) = host_session(&host_cfg, &h_br, &h_hp, &h_pp, now).unwrap();
+        let (mut hpc, mut hstate) =
+            host_session(&host_cfg, &h_br, &h_hp, &h_vc, &h_pp, now).unwrap();
         let offer = hpc.create_offer(None).unwrap();
         hpc.set_local_description(now, offer.clone()).unwrap();
 
         let v_br = Arc::new(AtomicU32::new(viewer_cfg.video_bitrate_bps));
         let v_hp = Arc::new(AtomicBool::new(false));
+        let v_vc = Arc::new(AtomicU8::new(viewer_cfg.video_codec.to_u8()));
         let v_pp = Arc::new(AtomicBool::new(false));
-        let (mut vpc, _vstate) = viewer_session(&viewer_cfg, &v_br, &v_hp, &v_pp, now).unwrap();
+        let (mut vpc, _vstate) =
+            viewer_session(&viewer_cfg, &v_br, &v_hp, &v_vc, &v_pp, now).unwrap();
         vpc.set_remote_description(now, offer).unwrap();
         let answer = vpc.create_answer(None).unwrap();
         vpc.set_local_description(now, answer.clone()).unwrap();
@@ -431,6 +629,7 @@ fn peer_with_high_flag(
     };
     let bitrate = Arc::new(AtomicU32::new(config.video_bitrate_bps));
     let high_profile = Arc::new(AtomicBool::new(false));
+    let video_codec = Arc::new(AtomicU8::new(config.video_codec.to_u8()));
     let pacer_paused = Arc::new(AtomicBool::new(false));
     (
         Peer { cmd, events },
@@ -442,6 +641,7 @@ fn peer_with_high_flag(
             event_tx,
             bitrate,
             high_profile,
+            video_codec,
             pacer_paused,
         ),
     )
