@@ -4,6 +4,28 @@ All notable changes to RTCI Access (formerly ReachMyDevice). Format loosely foll
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-24
+
+### Added
+- **RTT-adaptive `playout-delay` RTP header extension (`0/0 ms` on LAN) + LAN burst**: stamps
+  `http://www.webrtc.org/experiments/rtp-hdrext/playout-delay` on outbound video packets, dropping
+  browser jitter buffers to `0/0 ms` when ICE RTT `< 3 ms` (`0/20 ms` under `15 ms`, `0/100 ms`
+  on WAN) and raising pure-LAN initial GCC burst ceiling to `30 Mbps`.
+- **Hardware HEVC (H.265) up to 120 fps with automatic H.264 SDP fallback** (protocol MINOR 11):
+  `RMD_CODEC=auto` offers H.265 (PT 104, RFC 7798) ahead of H.264 High (PT 102) and Constrained
+  Baseline (PT 103), dynamically switching packetizer and encoder (VideoToolbox / MediaFoundation /
+  VA-API / NVENC) to H.264 for non-HEVC viewers. Adds 120 fps, 12/20 Mbps caps, and live codec
+  readout in the web viewer.
+- **1-click macOS HiDPI Virtual Display (`CGVirtualDisplay`) + Match Screen UI** (protocol MINOR 11):
+  runtime-resolved `NSClassFromString` Obj-C bridge with automatic `Drop` cleanup, `MatchDisplay`
+  control message behind the host authorization gate, web-viewer **Match Screen** toolbar button,
+  and `rtci-accessd display list|add`.
+- **Zero-account Direct LAN / Tailscale QR mode (`rtci-accessd direct`)**: in-process HTTP +
+  WebSocket signaling, automatic Tailscale (`100.64.0.0/10`) and LAN IPv4 detection, zero-dep
+  Unicode half-block QR code, and built-in direct browser viewer.
+- **AI-agent 1-prompt skill (`SKILL.md` + `GET /SKILL.md`)** and `strip = "symbols"` release
+  binary size optimization.
+
 ## [0.11.1] - 2026-12-23
 
 ### Added
