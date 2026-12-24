@@ -532,8 +532,48 @@
       syncKbToVideo();
       document.dispatchEvent(new CustomEvent('rmd-viewport-change'));
     };
-    rotBtn.onclick=()=>{ rot=(rot+1)%4; applyRot(); };
+    rotBtn.onclick=()=>{ rot=(rot+1)%4; applyRot(); if(matchActive) syncMatchDataset(true); };
     applyRot();
+
+    // ---- Quality / bandwidth state (initialized before Match Screen so
+    // syncMatchDataset can read qual.maxFps without hitting a TDZ error) ----
+    const QUAL_KEY='rmd_quality_v2';
+    const BR_STEPS=[500_000,1_000_000,1_500_000,2_000_000,2_500_000,4_000_000,6_000_000,8_000_000,12_000_000,20_000_000,0];
+    const Q_PRESETS={
+      responsive:{mode:'responsive',maxBitrateBps:2_500_000,maxFps:60,
+        label:'Responsive',desc:'Fastest input & fluid 60 fps updates (720p · 2.5 Mbps · low-latency encode, pauses zoomed PNG bursts).'},
+      balanced:{mode:'balanced',maxBitrateBps:4_000_000,maxFps:60,
+        label:'Balanced',desc:'Sharp 1080p with fluid 60 fps & fast encode (4 Mbps · adaptive QP).'},
+      crisp:{mode:'crisp',maxBitrateBps:0,maxFps:30,
+        label:'Crisp',desc:'Maximum text clarity (1080p · up to 8 Mbps · 30 fps · tight QP=30 + lossless zoomed PNG tiles).'}
+    };
+    const loadQuality=()=>{
+      try{
+        const raw=JSON.parse(localStorage.getItem(QUAL_KEY)||'null');
+        if(raw && Q_PRESETS[raw.mode]) return {
+          mode:raw.mode,
+          maxBitrateBps:Number.isFinite(raw.maxBitrateBps)?raw.maxBitrateBps:Q_PRESETS[raw.mode].maxBitrateBps,
+          maxFps:Number.isFinite(raw.maxFps)?raw.maxFps:Q_PRESETS[raw.mode].maxFps
+        };
+      }catch(_){}
+      return {...Q_PRESETS.responsive};
+    };
+    let qual=loadQuality();
+    const fmtBr=bps=>!bps?'Auto (host max)':(bps>=1_000_000?(bps/1_000_000).toFixed(bps%1_000_000?1:0)+' Mbps':Math.round(bps/1000)+' kbps');
+    const brIndex=bps=>{
+      if(!bps) return BR_STEPS.length-1;
+      let best=0, dist=Infinity;
+      for(let i=0;i<BR_STEPS.length-1;i++){ const d=Math.abs(BR_STEPS[i]-bps); if(d<dist){dist=d;best=i;} }
+      return best;
+    };
+    const applyQuality=(notify)=>{
+      vid.dataset.qualityMode=qual.mode;
+      vid.dataset.maxBitrateBps=String(qual.maxBitrateBps||0);
+      vid.dataset.maxFps=String(qual.maxFps||0);
+      localStorage.setItem(QUAL_KEY, JSON.stringify({mode:qual.mode,maxBitrateBps:qual.maxBitrateBps,maxFps:qual.maxFps}));
+      if(notify) document.dispatchEvent(new CustomEvent('rmd-quality-change'));
+    };
+    applyQuality(false);
 
     // 1-click Match Screen (host-side virtual display matched to this viewport).
     const matchBtn=$('match-display'); matchBtn.style.display='';
@@ -623,44 +663,6 @@
     const applyDragMode=()=>{ vid.dataset.dragmode=dragMode; };
     applyDragMode();
     // ---- Settings modal (bandwidth/latency balance + drag-select + leave confirm) ----
-    const QUAL_KEY='rmd_quality_v2';
-    const BR_STEPS=[500_000,1_000_000,1_500_000,2_000_000,2_500_000,4_000_000,6_000_000,8_000_000,12_000_000,20_000_000,0];
-    const Q_PRESETS={
-      responsive:{mode:'responsive',maxBitrateBps:2_500_000,maxFps:60,
-        label:'Responsive',desc:'Fastest input & fluid 60 fps updates (720p · 2.5 Mbps · low-latency encode, pauses zoomed PNG bursts).'},
-      balanced:{mode:'balanced',maxBitrateBps:4_000_000,maxFps:60,
-        label:'Balanced',desc:'Sharp 1080p with fluid 60 fps & fast encode (4 Mbps · adaptive QP).'},
-      crisp:{mode:'crisp',maxBitrateBps:0,maxFps:30,
-        label:'Crisp',desc:'Maximum text clarity (1080p · up to 8 Mbps · 30 fps · tight QP=30 + lossless zoomed PNG tiles).'}
-    };
-    const loadQuality=()=>{
-      try{
-        const raw=JSON.parse(localStorage.getItem(QUAL_KEY)||'null');
-        if(raw && Q_PRESETS[raw.mode]) return {
-          mode:raw.mode,
-          maxBitrateBps:Number.isFinite(raw.maxBitrateBps)?raw.maxBitrateBps:Q_PRESETS[raw.mode].maxBitrateBps,
-          maxFps:Number.isFinite(raw.maxFps)?raw.maxFps:Q_PRESETS[raw.mode].maxFps
-        };
-      }catch(_){}
-      return {...Q_PRESETS.responsive};
-    };
-    let qual=loadQuality();
-    const fmtBr=bps=>!bps?'Auto (host max)':(bps>=1_000_000?(bps/1_000_000).toFixed(bps%1_000_000?1:0)+' Mbps':Math.round(bps/1000)+' kbps');
-    const brIndex=bps=>{
-      if(!bps) return BR_STEPS.length-1;
-      let best=0, dist=Infinity;
-      for(let i=0;i<BR_STEPS.length-1;i++){ const d=Math.abs(BR_STEPS[i]-bps); if(d<dist){dist=d;best=i;} }
-      return best;
-    };
-    const applyQuality=(notify)=>{
-      vid.dataset.qualityMode=qual.mode;
-      vid.dataset.maxBitrateBps=String(qual.maxBitrateBps||0);
-      vid.dataset.maxFps=String(qual.maxFps||0);
-      localStorage.setItem(QUAL_KEY, JSON.stringify({mode:qual.mode,maxBitrateBps:qual.maxBitrateBps,maxFps:qual.maxFps}));
-      if(notify) document.dispatchEvent(new CustomEvent('rmd-quality-change'));
-    };
-    applyQuality(false);
-
     const qModeBtns=[...$('setqmode').querySelectorAll('button')];
     const qFpsBtns=[...$('setqfps').querySelectorAll('button')];
     const qBr=$('qbr');
@@ -677,6 +679,7 @@
       const p=Q_PRESETS[b.dataset.q]; if(!p) return;
       qual={mode:p.mode,maxBitrateBps:p.maxBitrateBps,maxFps:p.maxFps};
       applyQuality(true); paintQuality();
+      if(matchActive) syncMatchDataset(true);
     });
     qBr.oninput=()=>{
       qual.maxBitrateBps=BR_STEPS[Number(qBr.value)]??0;
@@ -689,6 +692,7 @@
     qFpsBtns.forEach(b=>b.onclick=()=>{
       qual.maxFps=Number(b.dataset.f)||0;
       applyQuality(true); paintQuality();
+      if(matchActive) syncMatchDataset(true);
     });
 
     // Live link stats readout (polled 1/s ONLY while Settings is open).
