@@ -1845,7 +1845,7 @@ fn authorization_permits(payload: &Payload, authorized: bool) -> bool {
 /// inject. Every other control message (ping, clipboard, display switch, the
 /// `ViewOnly` toggle itself…) is unaffected.
 fn view_only_suppresses(payload: &Payload, view_only: bool) -> bool {
-    view_only && matches!(payload, Payload::Input(_))
+    view_only && matches!(payload, Payload::Input(_) | Payload::Gamepad(_))
 }
 
 /// Whether a viewer's supplied connection password satisfies the host's. `None`
@@ -2220,6 +2220,16 @@ fn handle_control(
                 video.request_keyframe();
             }
         }
+        Payload::Gamepad(g) => {
+            tracing::trace!(
+                index = g.index,
+                connected = g.connected,
+                buttons_mask = format_args!("0x{:x}", g.buttons_mask),
+                axes = ?g.axes,
+                triggers = ?g.triggers,
+                "received remote gamepad state"
+            );
+        }
         _ => {}
     }
     ControlOutcome::Other
@@ -2304,6 +2314,7 @@ mod tests {
             Payload::ViewportHint(pb::ViewportHint::default()),
             Payload::SetQuality(pb::SetQuality::default()),
             Payload::MatchDisplay(pb::MatchDisplay::default()),
+            Payload::Gamepad(pb::GamepadState::default()),
         ];
         for p in &gated {
             assert!(
@@ -2346,6 +2357,12 @@ mod tests {
             !view_only_suppresses(&input, false),
             "Input must pass when view-only is off"
         );
+        let gamepad = Payload::Gamepad(pb::GamepadState::default());
+        assert!(
+            view_only_suppresses(&gamepad, true),
+            "Gamepad must be dropped while view-only"
+        );
+        assert!(!view_only_suppresses(&gamepad, false));
 
         let passthrough: Vec<Payload> = vec![
             hello_payload(),

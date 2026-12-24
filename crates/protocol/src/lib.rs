@@ -21,10 +21,10 @@ pub mod pb {
 
 pub use pb::{
     AudioFrame, Bye, ClipboardKind, ClipboardUpdate, DisplayDescriptor, DisplayList, Envelope,
-    FileAck, FileCancel, FileChunk, FileComplete, FileOffer, Hello, HelloAck, InputEvent, KeyEvent,
-    MatchDisplay, MouseButton, MouseMove, MouseScroll, Ping, Pong, ProofAlg, QualityMode,
-    RequestKeyframe, Role, SelectDisplay, SetQuality, SetZoom, VideoCodec, ViewOnly, ViewportHint,
-    ViewportTile, envelope, input_event,
+    FileAck, FileCancel, FileChunk, FileComplete, FileOffer, GamepadState, Hello, HelloAck,
+    InputEvent, KeyEvent, MatchDisplay, MouseButton, MouseMove, MouseScroll, Ping, Pong, ProofAlg,
+    QualityMode, RequestKeyframe, Role, SelectDisplay, SetQuality, SetZoom, VideoCodec, ViewOnly,
+    ViewportHint, ViewportTile, envelope, input_event,
 };
 
 /// Protocol major version. **Incompatible across mismatches** — bump only on a
@@ -50,8 +50,10 @@ pub const PROTOCOL_MAJOR: u32 = 1;
 /// MINOR 10 added live viewer-driven bandwidth/latency control (`SetQuality`,
 ///   backward-compatible additive oneof tag);
 /// MINOR 11 added hardware HEVC (`VideoCodec::H265`) and viewer-matched virtual
-///   displays (`MatchDisplay`, backward-compatible additive oneof tag).
-pub const PROTOCOL_MINOR: u32 = 11;
+///   displays (`MatchDisplay`, backward-compatible additive oneof tag);
+/// MINOR 12 added Web Gamepad API state forwarding (`GamepadState`,
+///   backward-compatible additive oneof tag).
+pub const PROTOCOL_MINOR: u32 = 12;
 
 /// Errors from encoding/decoding or handshake validation.
 #[derive(Debug, thiserror::Error)]
@@ -405,6 +407,46 @@ pub fn match_display(
     }))
 }
 
+/// Viewer → host: forward a W3C Standard Gamepad state snapshot (clamped to
+/// at most 4 controllers, 8 axes, and 4 analog triggers).
+pub fn gamepad_state(
+    index: u32,
+    connected: bool,
+    buttons_mask: u32,
+    axes: Vec<f32>,
+    triggers: Vec<f32>,
+) -> Envelope {
+    let axes = axes
+        .into_iter()
+        .take(8)
+        .map(|v| {
+            if v.is_finite() {
+                v.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let triggers = triggers
+        .into_iter()
+        .take(4)
+        .map(|v| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    envelope(pb::envelope::Payload::Gamepad(GamepadState {
+        index: index.min(3),
+        connected,
+        buttons_mask,
+        axes,
+        triggers,
+    }))
+}
+
 /// Viewer → host: report the locally-zoomed visible sub-region of the screen
 /// (normalized `[0,1]`) so the host can send crisp lossless PNG tiles when the
 /// region settles. Passing `w <= 0 || h <= 0 || (w >= 0.95 && h >= 0.95)`
@@ -728,6 +770,29 @@ mod tests {
         match decoded_ack.payload.unwrap() {
             pb::envelope::Payload::HelloAck(a) => {
                 assert_eq!(VideoCodec::try_from(a.video_codec), Ok(VideoCodec::H265));
+            }
+            other => panic!("wrong payload: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gamepad_state_roundtrip_and_clamps() {
+        let env = gamepad_state(
+            0,
+            true,
+            0b1011,
+            vec![0.5, -2.0, f32::NAN, 0.25],
+            vec![0.8, 1.5],
+        );
+        let decoded = decode(&encode(&env)).unwrap();
+        assert_eq!(decoded.protocol_minor, PROTOCOL_MINOR);
+        match decoded.payload.unwrap() {
+            pb::envelope::Payload::Gamepad(g) => {
+                assert_eq!(g.index, 0);
+                assert!(g.connected);
+                assert_eq!(g.buttons_mask, 0b1011);
+                assert_eq!(g.axes, vec![0.5, -1.0, 0.0, 0.25]);
+                assert_eq!(g.triggers, vec![0.8, 1.0]);
             }
             other => panic!("wrong payload: {other:?}"),
         }

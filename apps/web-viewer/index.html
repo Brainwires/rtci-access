@@ -349,6 +349,10 @@
   <div id="bar" class="idle hidden">
     <div class="brand"><div class="logo">RTCI</div><strong>RTCI Access</strong></div>
     <span id="barStatus" role="status" aria-live="polite"><span class="status-dot"></span><span class="status-label">Idle</span></span><div class="sp"></div>
+    <button id="audio-toggle" class="iconbtn ghost rotc" title="System Audio (muted — click to unmute)" aria-label="Toggle Audio" style="display:none">
+      <svg id="audio-icon-off" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+      <svg id="audio-icon-on" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+    </button>
     <button id="match-display" class="iconbtn ghost rotc" title="Match Screen (virtual display)" aria-label="Match Screen" style="display:none">
       <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/><polyline points="7 8 7 6 9 6"/><polyline points="17 12 17 14 15 14"/></svg>
     </button>
@@ -554,6 +558,61 @@
       matchResizeTimer=setTimeout(()=>syncMatchDataset(true), 250);
     });
     syncMatchDataset(false);
+
+    // 1-click System Audio unmute/mute (handles browser autoplay policy cleanly).
+    const audioBtn=$('audio-toggle'); audioBtn.style.display='';
+    const syncAudioUi=()=>{
+      const unmuted=!vid.muted;
+      audioBtn.classList.toggle('active', unmuted);
+      $('audio-icon-on').style.display=unmuted?'':'none';
+      $('audio-icon-off').style.display=unmuted?'none':'';
+      audioBtn.title=unmuted?'System Audio active — click to mute':'System Audio muted — click to unmute';
+    };
+    audioBtn.onclick=()=>{
+      vid.muted=!vid.muted;
+      if(!vid.muted && vid.paused) vid.play().catch(()=>{});
+      syncAudioUi();
+    };
+    syncAudioUi();
+
+    // Web Gamepad API 60 Hz diff poller (zero overhead when no controller connected).
+    const lastPadSig=new Map();
+    let padLoopActive=false;
+    const pollGamepads=()=>{
+      if(!navigator.getGamepads){ padLoopActive=false; return; }
+      const pads=navigator.getGamepads();
+      let anyConnected=false;
+      for(let i=0;i<Math.min(pads.length,4);i++){
+        const gp=pads[i];
+        if(!gp){
+          if(lastPadSig.has(i)){
+            lastPadSig.delete(i);
+            vid.dataset.gamepadJson=JSON.stringify({index:i,connected:false,buttons:0,axes:[],triggers:[]});
+            document.dispatchEvent(new CustomEvent('rmd-gamepad-state'));
+          }
+          continue;
+        }
+        anyConnected=true;
+        let mask=0;
+        for(let b=0;b<Math.min(gp.buttons.length,24);b++){
+          if(gp.buttons[b] && gp.buttons[b].pressed) mask|=(1<<b);
+        }
+        const q=(v)=>Math.round((Number.isFinite(v)?v:0)*1000)/1000;
+        const axes=[0,1,2,3].map(k=>q(gp.axes[k]||0));
+        const triggers=[q(gp.buttons[6]?.value||0), q(gp.buttons[7]?.value||0)];
+        const sig=`${mask}|${axes.join(',')}|${triggers.join(',')}`;
+        if(lastPadSig.get(i)!==sig){
+          lastPadSig.set(i,sig);
+          vid.dataset.gamepadJson=JSON.stringify({index:i,connected:true,buttons:mask,axes,triggers});
+          document.dispatchEvent(new CustomEvent('rmd-gamepad-state'));
+        }
+      }
+      if(anyConnected) requestAnimationFrame(pollGamepads);
+      else padLoopActive=false;
+    };
+    window.addEventListener('gamepadconnected',()=>{
+      if(!padLoopActive){ padLoopActive=true; requestAnimationFrame(pollGamepads); }
+    });
 
     // Drag-select trigger, user-selectable and persisted (now lives in Settings).
     // The WASM input handler reads `data-dragmode` off the video (like data-rot) to
