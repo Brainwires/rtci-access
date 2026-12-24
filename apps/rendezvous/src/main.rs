@@ -25,6 +25,15 @@ async fn main() -> anyhow::Result<()> {
         None => tracing::info!("TURN relay disabled (STUN-only, peer-to-peer)"),
     }
     let state = init_state(cfg).await?;
+    if let Some(pool) = &state.turn_pool {
+        tracing::info!(
+            nodes = pool.len(),
+            servers_per_client = pool.servers_per_client(),
+            stale_ttl_secs = pool.stale_ttl().as_secs(),
+            "multi-node TURN pool enabled"
+        );
+        pool.spawn_eviction_task(std::time::Duration::from_secs(10), pool.stale_ttl());
+    }
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "RTCI Access rendezvous listening");

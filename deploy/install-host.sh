@@ -15,7 +15,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/rmd"
 BIN_DIR="$HOME/.local/bin"
-BIN_NAME="rmdd"   # the host daemon binary (package rmd-host builds `rmdd`)
+BIN_NAME="rmdd"         # legacy Unix-style CLI alias
+PRIMARY_BIN="rtci-accessd"
 
 log() { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!!\033[0m %s\n' "$*" >&2; }
@@ -27,13 +28,18 @@ if [[ $# -ge 1 ]]; then
 else
   log "Building the host (cargo build --release)…"
   ( cd "$REPO_ROOT" && cargo build --release -p rmd-host )
-  SRC_BIN="$REPO_ROOT/target/release/$BIN_NAME"
+  if [[ -x "$REPO_ROOT/target/release/$PRIMARY_BIN" ]]; then
+    SRC_BIN="$REPO_ROOT/target/release/$PRIMARY_BIN"
+  else
+    SRC_BIN="$REPO_ROOT/target/release/$BIN_NAME"
+  fi
 fi
 
-# 2. Install the binary.
+# 2. Install the binary (primary rtci-accessd + rmdd compatibility symlink).
 mkdir -p "$BIN_DIR"
-install -m 0755 "$SRC_BIN" "$BIN_DIR/$BIN_NAME"
-log "Installed $BIN_DIR/$BIN_NAME"
+install -m 0755 "$SRC_BIN" "$BIN_DIR/$PRIMARY_BIN"
+ln -sf "$PRIMARY_BIN" "$BIN_DIR/$BIN_NAME"
+log "Installed $BIN_DIR/$PRIMARY_BIN (alias: $BIN_DIR/$BIN_NAME)"
 
 # 3. Seed config: env template + empty authorized_keys (do not clobber).
 mkdir -p "$CONFIG_DIR"

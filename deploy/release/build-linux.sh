@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# Build + package + publish the ReachMyDevice Linux (x86_64) release artifacts.
+# Build + package + publish the RTCI Access / ReachMyDevice Linux release artifacts.
 #
 # Runs locally on a Linux build host (e.g. biscuits), triggered by bd-webhook on
 # a version-tag push. Produces, in ./dist:
-#   - raw binaries:      rmd-{host,viewer,rendezvous}-linux-x86_64
-#   - tarball:           rmd-<version>-linux-x86_64.tar.gz
-#   - Debian packages:   rmd-host_<version>_amd64.deb, rmd-rendezvous_..._amd64.deb
-#   - SHA256SUMS + a .minisig for every artifact
+#   - raw binaries:      rtci-accessd-linux-<arch>, rtci-access-linux-<arch>,
+#                        rtci-access-rendezvous-linux-<arch>
+#                        (plus legacy rmdd-linux-<arch>, rmd-linux-<arch>,
+#                        rmd-rendezvous-linux-<arch> compatibility aliases)
+#   - tarball:           rmd-<version>-linux-<arch>.tar.gz  (bin/rtci-access* + rmdd/rmd symlinks)
+#   - Debian packages:   rmd-host_<version>_<deb-arch>.deb, rmd-rendezvous_..._<deb-arch>.deb
+#   - SHA256SUMS-linux-<arch> + a .minisig for every artifact
 # then creates/updates the GitHub Release v<version> and uploads them all.
 #
 # Usage:
@@ -88,8 +91,8 @@ mkdir -p "$STAGE/$PKG/bin"
 for b in "${BINS[@]}"; do
   cb="$(cargobin "$b")"
   bn="$(binname "$b")"
-  install -m 0755 "$BINDIR/$cb" "$STAGE/$PKG/bin/$bn"
-  [[ "$cb" != "$bn" ]] && install -m 0755 "$BINDIR/$cb" "$STAGE/$PKG/bin/$cb"
+  install -m 0755 "$BINDIR/$cb" "$STAGE/$PKG/bin/$cb"
+  [[ "$cb" != "$bn" ]] && ln -sf "$cb" "$STAGE/$PKG/bin/$bn"
 done
 install -m 0755 deploy/install-host.sh "$STAGE/$PKG/install-host.sh"
 # The licence travels with the binaries (Elastic-2.0: LICENSE + NOTICE); a

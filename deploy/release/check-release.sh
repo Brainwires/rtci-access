@@ -17,14 +17,18 @@ set -euo pipefail
 TAG="${1:?usage: check-release.sh <tag>}"
 case "$TAG" in v*) : ;; *) TAG="v$TAG" ;; esac
 VER="${TAG#v}"
-GH_REPO="${RMD_GH_REPO:-Brainwires/reachmydevice}"
+GH_REPO="${RMD_GH_REPO:-rtci-dev/rtci-access}"
 BASE="https://github.com/$GH_REPO/releases/download/$TAG"
 SLUGS="${RMD_EXPECTED_SLUGS:-linux-x86_64 linux-arm64 macos-x86_64 macos-arm64}"
 
 missing=0
 have() { curl -fsSLI "$BASE/$1" >/dev/null 2>&1; }
 for slug in $SLUGS; do
-  for asset in "rmd-$VER-$slug.tar.gz" "rmd-$VER-$slug.tar.gz.minisig" "SHA256SUMS-$slug" "SHA256SUMS-$slug.minisig"; do
+  case "$slug" in
+    windows-*) ext="zip" ;;
+    *)         ext="tar.gz" ;;
+  esac
+  for asset in "rmd-$VER-$slug.$ext" "rmd-$VER-$slug.$ext.minisig" "SHA256SUMS-$slug" "SHA256SUMS-$slug.minisig"; do
     if have "$asset"; then printf 'ok      %s\n' "$asset"
     else printf 'MISSING %s\n' "$asset" >&2; missing=$((missing + 1)); fi
   done

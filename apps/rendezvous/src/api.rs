@@ -655,6 +655,17 @@ pub struct TokenQuery {
     token: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct IceQuery {
+    /// Deprecated fallback: prefer `Authorization: Bearer <token>` (keeps tokens
+    /// out of URLs/logs — H3). Still accepted for existing clients.
+    #[serde(default)]
+    token: Option<String>,
+    /// Optional preferred TURN region hint (e.g. `us-east`, `eu-central`).
+    #[serde(default)]
+    region: Option<String>,
+}
+
 /// Extract a bearer token from `Authorization: Bearer <token>`.
 fn bearer_token(headers: &HeaderMap) -> Option<String> {
     headers
@@ -731,7 +742,7 @@ fn turn_creds_for(
 pub async fn ice_servers(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
+    Query(q): Query<IceQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
     // First-party web viewer authenticates with a live console **session**
     // (`Authorization: Bearer`), proving an active login rather than presenting a
@@ -743,7 +754,9 @@ pub async fn ice_servers(
     let user_id = if let Some(uid) = session_user(&state, &headers).await? {
         uid
     } else {
-        let token = request_token(&headers, &q).ok_or(AppError::Unauthorized)?;
+        let token = bearer_token(&headers)
+            .or_else(|| q.token.clone())
+            .ok_or(AppError::Unauthorized)?;
         match state.credential_resolver.resolve(&state.pool, &token).await {
             Some(cred) => cred.user_id,
             None => return Err(AppError::Unauthorized),
@@ -757,26 +770,48 @@ pub async fn ice_servers(
     // so the console can prompt the user to subscribe.
     let decision = state.entitlement.allow_relay(user_id).await;
 
+    let preferred_region = q
+        .region
+        .as_deref()
+        .or_else(|| headers.get("x-turn-region").and_then(|v| v.to_str().ok()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let mut servers: Vec<serde_json::Value> = Vec::new();
     let mut relay_denied: Option<&'static str> = None;
     match &state.config.turn {
         Some(turn) => {
-            let (host, port) = (&turn.host, turn.port);
-            // The coturn STUN endpoint is always safe to hand out (no bandwidth
-            // cost); only the relaying `turn:` creds are gated.
-            servers.push(serde_json::json!({ "urls": [format!("stun:{host}:{port}")] }));
-            if decision.allowed() {
-                let (username, credential) = turn_creds_for(&state, user_id, turn);
-                servers.push(serde_json::json!({
-                    "urls": [
-                        format!("turn:{host}:{port}?transport=udp"),
-                        format!("turn:{host}:{port}?transport=tcp"),
-                    ],
-                    "username": username,
-                    "credential": credential,
-                }));
+            let creds = if decision.allowed() {
+                Some(turn_creds_for(&state, user_id, turn))
             } else {
                 relay_denied = decision.reason();
+                None
+            };
+            let creds_ref = creds.as_ref().map(|(u, c)| (u.as_str(), c.as_str()));
+
+            // When a multi-node TurnPool is attached and has healthy nodes,
+            // emit STUN/TURN/TURNS entries from the selected node(s).
+            if let Some(pool) = &state.turn_pool {
+                servers = pool.ice_servers_for(preferred_region, creds_ref);
+            }
+
+            // Seamless fallback to the single-TURN config when no pool is
+            // configured, the pool is empty, or all nodes are evicted/unhealthy.
+            if servers.is_empty() {
+                let (host, port) = (&turn.host, turn.port);
+                // The coturn STUN endpoint is always safe to hand out (no bandwidth
+                // cost); only the relaying `turn:` creds are gated.
+                servers.push(serde_json::json!({ "urls": [format!("stun:{host}:{port}")] }));
+                if let Some((username, credential)) = creds_ref {
+                    servers.push(serde_json::json!({
+                        "urls": [
+                            format!("turn:{host}:{port}?transport=udp"),
+                            format!("turn:{host}:{port}?transport=tcp"),
+                        ],
+                        "username": username,
+                        "credential": credential,
+                    }));
+                }
             }
         }
         None => {
