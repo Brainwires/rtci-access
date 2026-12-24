@@ -7,7 +7,7 @@ How ReachMyDevice ships prebuilt binaries. Two build hosts because **a macOS `.a
 |----------|-----------|----------|---------|
 | **macOS x86_64 + arm64** | raw binaries, `.tar.gz`, `.dmg` | a Mac (cross-builds both arches) | its own GitHub webhook, `v*` tag |
 | **Linux x86_64** | raw binaries, `.tar.gz`, `.deb` (host + rendezvous) | biscuits (Linux) | its own GitHub webhook, `v*` tag |
-| **Windows** | — | — | build-from-source only (no Windows build host) |
+| **Windows x86_64** | raw binaries, `.zip`, `install.ps1` | Windows host / `windows-latest` | `build-windows.ps1` / `build-windows.sh` |
 
 `build-macos.sh` builds **one** arch (the host's, or `RMD_MAC_ARCH=x86_64|arm64`).
 The decentralized CI (`rmd-ci`'s `build-release.sh`) runs it for **both** arches
@@ -24,9 +24,11 @@ per-host webhook build lives in the private `rmd-ci` repo.
 ## Files
 
 - `common.sh` — shared helpers (version, signing, checksums, `gh` upload).
-- `build-linux.sh` — Linux artifacts + `.deb`; run on biscuits (webhook or by hand).
-- `build-macos.sh` — macOS artifacts + `.app`/`.dmg`; run on a Mac.
+- `build-linux.sh` — Linux artifacts (`rtci-accessd`, `rtci-access`, `rtci-access-rendezvous` + `rmdd`/`rmd` symlinks) + `.deb`; run on biscuits (webhook or by hand).
+- `build-macos.sh` — macOS artifacts (`rtci-accessd`, `rtci-access` + `rmdd`/`rmd` symlinks) + `.app`/`.dmg`; run on a Mac.
+- `build-windows.ps1` / `build-windows.sh` — Windows host artifacts (`rtci-accessd.exe` + `rmdd.exe`, `.zip`, `install.ps1`, `SHA256SUMS-windows-<arch>`, `.minisig`).
 - `install.sh` — the `curl | sh` end-user installer (detect OS/arch, verify, install).
+- `install.ps1` — the Windows PowerShell end-user installer (`irm ... | iex`).
 - `setup-keys.sh` — one-time: generate the minisign signing key + pin its pubkey.
 - `check-release.sh` — after publishing: every platform's assets are on the release.
 - `check-lock-drift.sh` — before tagging (and in CI): `fuzz/Cargo.lock` and

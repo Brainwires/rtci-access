@@ -47,6 +47,11 @@ pub struct AppState {
     /// `RMD_LANDING_HOSTS` is unset), any host not starting with `app.` serves
     /// the RTCI Access home page.
     pub landing_hosts: Option<Vec<String>>,
+    /// Optional multi-node TURN pool for region/load-aware `/api/ice` selection.
+    /// Defaults to `None` (single-TURN `config.turn` behavior); attach via
+    /// [`AppState::with_turn_pool`] or by setting `RMD_TURN_NODES` when using
+    /// [`crate::init_state`].
+    pub turn_pool: Option<Arc<crate::turn_pool::TurnPool>>,
     /// WebAuthn relying party, when passkeys are configured (`RMD_RZ_WEBAUTHN_*`).
     /// `None` disables the passkey routes at runtime.
     #[cfg(feature = "passkeys")]
@@ -83,11 +88,20 @@ impl AppState {
             session_observer: None,
             landing_html: None,
             landing_hosts: None,
+            turn_pool: None,
             #[cfg(feature = "passkeys")]
             webauthn: crate::webauthn::from_env(),
             #[cfg(feature = "passkeys")]
             webauthn_reg: Arc::new(crate::webauthn::ChallengeStore::default()),
         }
+    }
+
+    /// Attach a multi-node [`crate::turn_pool::TurnPool`] for `/api/ice`
+    /// selection. When the pool is empty or all nodes are unhealthy/evicted,
+    /// `/api/ice` seamlessly falls back to `config.turn`.
+    pub fn with_turn_pool(mut self, pool: Arc<crate::turn_pool::TurnPool>) -> Self {
+        self.turn_pool = Some(pool);
+        self
     }
 }
 

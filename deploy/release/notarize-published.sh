@@ -13,12 +13,16 @@ require_cmd gh; require_cmd xcrun
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 cd "$WORK"
 gh release download "v$VERSION" -R "$GH_REPO" \
-  -p "ReachMyDevice-$VERSION-*.dmg" -p "rmd-macos-*" -p "rmdd-macos-*" -p "SHA256SUMS-macos-*"
+  -p "ReachMyDevice-$VERSION-*.dmg" \
+  -p "rtci-access-macos-*" -p "rtci-accessd-macos-*" \
+  -p "rmd-macos-*" -p "rmdd-macos-*" \
+  -p "SHA256SUMS-macos-*"
 rm -f ./*.minisig
 for sums in SHA256SUMS-macos-*; do
   shasum -a 256 -c "$sums" --ignore-missing >/dev/null || die "checksum mismatch in $sums"
 done
-for f in ReachMyDevice-"$VERSION"-*.dmg rmd-macos-* rmdd-macos-*; do
+shopt -s nullglob
+for f in ReachMyDevice-"$VERSION"-*.dmg rtci-access-macos-* rtci-accessd-macos-* rmd-macos-* rmdd-macos-*; do
   [[ "$f" == *.minisig || "$f" == SHA256SUMS* ]] && continue
   codesign --verify --strict "$f" 2>/dev/null || die "$f is not validly signed; notarization would be refused"
   sub="$f"; [[ "$f" == *.dmg ]] || { ditto -c -k "$f" "$f.zip"; sub="$f.zip"; }

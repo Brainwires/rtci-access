@@ -101,21 +101,34 @@ impl Config {
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
         let turn = if turn_enabled {
-            match (
-                std::env::var("RMD_TURN_SECRET")
-                    .ok()
-                    .filter(|s| !s.is_empty()),
-                std::env::var("RMD_TURN_HOST")
-                    .ok()
-                    .filter(|s| !s.is_empty()),
-            ) {
-                (Some(secret), Some(host)) => Some(TurnConfig {
-                    secret,
-                    host,
-                    port: std::env::var("RMD_TURN_PORT")
+            let secret = std::env::var("RMD_TURN_SECRET")
+                .ok()
+                .filter(|s| !s.is_empty());
+            let host_and_port = std::env::var("RMD_TURN_HOST")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|host| {
+                    let port = std::env::var("RMD_TURN_PORT")
                         .ok()
                         .and_then(|v| v.parse().ok())
-                        .unwrap_or(3478),
+                        .unwrap_or(3478);
+                    (host, port)
+                })
+                .or_else(|| {
+                    // When RMD_TURN_NODES is configured without RMD_TURN_HOST,
+                    // seed the fallback host/port from the first configured node
+                    // so shared-secret credential minting stays active.
+                    std::env::var("RMD_TURN_NODES")
+                        .ok()
+                        .and_then(|raw| crate::turn_pool::parse_turn_nodes(&raw).ok())
+                        .and_then(|nodes| nodes.into_iter().next())
+                        .map(|n| (n.host, n.udp_port))
+                });
+            match (secret, host_and_port) {
+                (Some(secret), Some((host, port))) => Some(TurnConfig {
+                    secret,
+                    host,
+                    port,
                     // Short by default (10 min): a leaked/shared credential is
                     // useful only briefly, and the broker mints fresh creds per
                     // session. Raise via RMD_TURN_TTL if clients are long-lived.
@@ -126,8 +139,8 @@ impl Config {
                 }),
                 _ => {
                     tracing::warn!(
-                        "RMD_TURN_ENABLED is set but RMD_TURN_SECRET/RMD_TURN_HOST are \
-                         missing — TURN relay stays disabled (STUN-only)"
+                        "RMD_TURN_ENABLED is set but RMD_TURN_SECRET/RMD_TURN_HOST (or RMD_TURN_NODES) \
+                         are missing — TURN relay stays disabled (STUN-only)"
                     );
                     None
                 }

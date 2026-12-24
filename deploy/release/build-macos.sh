@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Build + package + publish the ReachMyDevice macOS (Apple Silicon) release artifacts.
+# Build + package + publish the RTCI Access / ReachMyDevice macOS release artifacts.
 #
-# Run on a Mac (Apple Silicon). biscuits/Linux CANNOT produce these — a real .app
+# Run on a Mac (Apple Silicon or Intel). Linux CANNOT produce these — a real .app
 # and .dmg need macOS tooling. Produces, in ./dist:
-#   - raw binaries:  rmd-{host,viewer}-macos-arm64
-#   - tarball:       rmd-<version>-macos-arm64.tar.gz
-#   - app + dmg:     ReachMyDevice-<version>.dmg  (contains "ReachMyDevice Viewer.app")
-#   - SHA256SUMS + a .minisig for every artifact
+#   - raw binaries:  rtci-accessd-macos-<arch>, rtci-access-macos-<arch>
+#                    (plus legacy rmdd-macos-<arch>, rmd-macos-<arch> aliases)
+#   - tarball:       rmd-<version>-macos-<arch>.tar.gz  (bin/rtci-accessd, bin/rtci-access + rmdd/rmd symlinks)
+#   - app + dmg:     ReachMyDevice-<version>-<arch>.dmg (contains "ReachMyDevice Viewer.app")
+#   - SHA256SUMS-macos-<arch> + a .minisig for every artifact
 # then creates/updates the GitHub Release v<version> and uploads them.
 #
 # Apple code signing: every binary, the .app and the .dmg are signed with a
@@ -106,8 +107,8 @@ mkdir -p "$STAGE/$PKG/bin"
 for b in "${BINS[@]}"; do
   cb="$(cargobin "$b")"
   bn="$(binname "$b")"
-  install -m 0755 "$BINDIR/$cb" "$STAGE/$PKG/bin/$bn"
-  [[ "$cb" != "$bn" ]] && install -m 0755 "$BINDIR/$cb" "$STAGE/$PKG/bin/$cb"
+  install -m 0755 "$BINDIR/$cb" "$STAGE/$PKG/bin/$cb"
+  [[ "$cb" != "$bn" ]] && ln -sf "$cb" "$STAGE/$PKG/bin/$bn"
 done
 install -m 0755 deploy/install-host.sh "$STAGE/$PKG/install-host.sh"
 # The licence travels with the binaries (Elastic-2.0: LICENSE + NOTICE); a
@@ -124,7 +125,8 @@ log "Tarball: $PKG.tar.gz"
 APPNAME="ReachMyDevice Viewer"
 APPDIR="$(mktemp -d)/$APPNAME.app"
 mkdir -p "$APPDIR/Contents/MacOS" "$APPDIR/Contents/Resources"
-install -m 0755 "$BINDIR/rtci-access" "$APPDIR/Contents/MacOS/rmd"
+install -m 0755 "$BINDIR/rtci-access" "$APPDIR/Contents/MacOS/rtci-access"
+ln -sf rtci-access "$APPDIR/Contents/MacOS/rmd"
 
 ICON_TAG=""
 if [[ -f "$REL_DIR/assets/ReachMyDevice.icns" ]]; then
@@ -140,7 +142,7 @@ cat > "$APPDIR/Contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>ReachMyDevice Viewer</string>
   <key>CFBundleDisplayName</key><string>ReachMyDevice Viewer</string>
   <key>CFBundleIdentifier</key><string>dev.reachmy.viewer</string>
-  <key>CFBundleExecutable</key><string>rmd</string>
+  <key>CFBundleExecutable</key><string>rtci-access</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -171,13 +173,15 @@ if [[ -n "$CODESIGN_ID" && -n "${RMD_NOTARY_PROFILE:-}" ]]; then
     || die "notarization of the .dmg failed"
   xcrun stapler staple "$DMG" || die "stapling the .dmg failed"
   # A bare binary cannot be stapled; notarizing it lets Gatekeeper's online check pass.
-  NZIP="$(mktemp -d)/rmd-binaries.zip"
+  NDIR="$(mktemp -d)"
+  NZIP="$NDIR/rmd-binaries.zip"
   ditto -c -k --keepParent "$BINDIR/rtci-accessd" "$NZIP"
   ditto -c -k "$BINDIR/rtci-access" "$NZIP.rmd.zip"
   xcrun notarytool submit "$NZIP" --keychain-profile "$RMD_NOTARY_PROFILE" --wait \
-    || die "notarization of rmdd failed"
+    || die "notarization of rtci-accessd failed"
   xcrun notarytool submit "$NZIP.rmd.zip" --keychain-profile "$RMD_NOTARY_PROFILE" --wait \
-    || die "notarization of rmd failed"
+    || die "notarization of rtci-access failed"
+  rm -rf "$NDIR"
 elif [[ -n "$CODESIGN_ID" ]]; then
   warn "RMD_NOTARY_PROFILE not set — signed but not notarized (a downloaded .dmg still meets Gatekeeper's warning)"
 fi

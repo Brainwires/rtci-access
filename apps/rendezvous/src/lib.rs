@@ -24,11 +24,13 @@ pub mod resolver;
 pub mod security;
 pub mod signaling;
 pub mod throttle;
+pub mod turn_pool;
 #[cfg(feature = "passkeys")]
 pub mod webauthn;
 
 pub use config::Config;
 pub use db::AppState;
+pub use turn_pool::{TurnNodeConfig, TurnNodeStatus, TurnPool};
 // The relay-entitlement seam. The default is open (`allow_all`); a private paid
 // build injects its own policy via `AppState::new` + `router_with`.
 pub use rmd_entitlement::{BoxFuture, RelayDecision, RelayEntitlement, allow_all};
@@ -54,7 +56,11 @@ pub async fn open_pool(cfg: &Config) -> anyhow::Result<sqlx::SqlitePool> {
 /// [`open_pool`] + [`AppState::new`] + [`router_with`]).
 pub async fn init_state(cfg: Config) -> anyhow::Result<AppState> {
     let pool = open_pool(&cfg).await?;
-    Ok(AppState::new(pool, cfg, allow_all()))
+    let mut state = AppState::new(pool, cfg, allow_all());
+    if let Some(turn_pool) = turn_pool::TurnPool::from_env()? {
+        state = state.with_turn_pool(Arc::new(turn_pool));
+    }
+    Ok(state)
 }
 
 /// Build the router with all routes + middleware (rate limiting, tracing).
