@@ -56,10 +56,10 @@ rmd-transport = { path = "crates/transport" }
 rmd-input = { path = "crates/input" }
 rmd-ipc = { path = "crates/ipc" }
 rmd-session = { path = "crates/session" }
-# upstream rtci media/capture crates (1.3.0)
-rtci-capture = { version = "1.3.0", default-features = false, features = ["synthetic", "screen", "scale", "convert"] }
-rtci-audio = { version = "1.3.0", default-features = false }
-rtci-video = { version = "1.3.0", default-features = false }
+# upstream rtci media/capture crates (1.4.0)
+rtci-capture = { version = "1.4.0", default-features = false, features = ["synthetic", "screen", "scale", "convert"] }
+rtci-audio = { version = "1.4.0", default-features = false }
+rtci-video = { version = "1.4.0", default-features = false }
 # Relay-entitlement seam: the open-source default is `AllowAll`; a private plugin
 # can inject a paid policy when composing the server (see apps/rendezvous).
 rmd-entitlement = { path = "crates/entitlement" }
