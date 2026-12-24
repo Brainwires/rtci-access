@@ -280,6 +280,7 @@ jobs:
     # env var re-selects floating `nightly` for every cargo call.
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-07-20
+      CARGO_BUILD_JOBS: "1"
     steps:
       - uses: actions/checkout@v4
       - name: Install system deps
@@ -300,7 +301,7 @@ jobs:
       - name: Run fuzz targets (60s each)
         run: |
           for t in protocol_decode filexfer_handle relay_frame; do
-            cargo fuzz run "$t" -- -max_total_time=60 -rss_limit_mb=4096
+            cargo fuzz run "$t" -- -max_total_time=60 -rss_limit_mb=1536
           done
 
   # Windows: native x86_64 host (DXGI Desktop Duplication + GDI fallback,
