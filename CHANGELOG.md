@@ -24,12 +24,21 @@ All notable changes to RTCI Access (formerly ReachMyDevice). Format loosely foll
   `common.sh` (#68).
 
 ### Changed
+- **Upgraded `rtci` workspace crates to `1.4.0`**: pulls in cross-platform HEVC 10-bit HDR and
+  AV1 hardware encoder parity (VideoToolbox, NVENC, VA-API, Media Foundation) and multi-shard
+  Room SFU scaling.
 - **Post-rename release packaging scripts**: updated `deploy/release/build-{macos,linux}.sh`,
   `deploy/release/check-release.sh`, `deploy/release/notarize-published.sh`, and
   `deploy/install-host.sh` to ship primary `rtci-accessd` / `rtci-access` /
   `rtci-access-rendezvous` binaries with `rmdd` / `rmd` compatibility symlinks (#68).
 - **Self-hosted Fleet CI**: routed GitHub Actions workflows through self-hosted Fleet
   `pick-runners` (#67).
+
+### Fixed
+- **Web viewer connected-screen toolbar buttons**: fixed a JavaScript Temporal Dead Zone
+  (`ReferenceError: Cannot access 'qual' before initialization`) in `apps/web-viewer/index.html`
+  that prevented `#match-display`, `#audio-toggle`, `#kbd-toggle`, `#settings`, and `#disconnect`
+  from functioning in session mode (#70).
 
 ## [0.12.0] - 2026-12-24
 
