@@ -1223,6 +1223,36 @@ fn send_match_display_from_dom(dc: &RtcDataChannel) {
     let _ = dc.send_with_u8_array(&rmd_protocol::encode(&env));
 }
 
+/// Forward the latest Web Gamepad API state snapshot (serialized into
+/// `#screen.dataset.gamepadJson` by the 60 Hz diff poller in `index.html`).
+fn send_gamepad_from_dom(dc: &RtcDataChannel) {
+    if dc.ready_state() != web_sys::RtcDataChannelState::Open {
+        return;
+    }
+    let Some(raw) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("screen"))
+        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+        .and_then(|el| el.dataset().get("gamepadJson"))
+    else {
+        return;
+    };
+    #[derive(serde::Deserialize)]
+    struct PadJson {
+        index: u32,
+        connected: bool,
+        buttons: u32,
+        axes: Vec<f32>,
+        triggers: Vec<f32>,
+    }
+    let Ok(pad) = serde_json::from_str::<PadJson>(&raw) else {
+        return;
+    };
+    let env =
+        rmd_protocol::gamepad_state(pad.index, pad.connected, pad.buttons, pad.axes, pad.triggers);
+    let _ = dc.send_with_u8_array(&rmd_protocol::encode(&env));
+}
+
 /// Whether the password modal is currently shown (its `#pwmodal` lacks `.hidden`).
 /// The document key handler checks this so it doesn't steal keystrokes from the field.
 fn password_modal_open() -> bool {
@@ -1935,6 +1965,17 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
                 cb_m.as_ref().unchecked_ref(),
             );
             cb_m.forget();
+
+            // Forward Web Gamepad API state snapshots over the DataChannel.
+            let dc_gp = dc.clone();
+            let cb_gp = Closure::<dyn FnMut(web_sys::Event)>::new(move |_e: web_sys::Event| {
+                send_gamepad_from_dom(&dc_gp);
+            });
+            let _ = d.add_event_listener_with_callback(
+                "rmd-gamepad-state",
+                cb_gp.as_ref().unchecked_ref(),
+            );
+            cb_gp.forget();
         }
         if let Some(win) = web_sys::window() {
             let send_vh = send_viewport_hint_now.clone();

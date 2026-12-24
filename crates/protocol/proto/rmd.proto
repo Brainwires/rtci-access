@@ -52,6 +52,9 @@ message Envelope {
     // (added in MINOR 11; older hosts ignore unknown fields and keep capturing
     // the physical display).
     MatchDisplay match_display = 31;
+    // Web Gamepad API state snapshot forwarded from viewer to host
+    // (added in MINOR 12; older hosts ignore unknown fields).
+    GamepadState gamepad = 32;
   }
 }
 
@@ -386,4 +389,22 @@ message MatchDisplay {
   bool hidpi = 4;
   // Desired refresh rate in Hz (0 = host default, typically 60).
   uint32 refresh_hz = 5;
+}
+
+// --- Web Gamepad API forwarding (added in MINOR 12) ------------------------
+
+// Viewer -> host: snapshot of one connected gamepad (W3C standard mapping).
+// Sent only when button bitmask or quantized stick/trigger values change.
+message GamepadState {
+  // Controller slot index (0..=3).
+  uint32 index = 1;
+  // False when the controller disconnects.
+  bool connected = 2;
+  // W3C Standard Gamepad button bitmask (bits 0..=16: A/B/X/Y, bumpers,
+  // triggers, back/start, stick clicks, d-pad, home).
+  uint32 buttons_mask = 3;
+  // Normalized stick axes in [-1.0, 1.0]: [lx, ly, rx, ry].
+  repeated float axes = 4;
+  // Analog trigger pressures in [0.0, 1.0]: [lt, rt].
+  repeated float triggers = 5;
 }

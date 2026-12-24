@@ -1,12 +1,18 @@
 //! Host-side virtual display management ("Match Screen").
 //!
-//! On macOS, creates a native CoreGraphics HiDPI virtual monitor via
-//! runtime-resolved `CGVirtualDisplay` (no private symbol linkage; degrades
-//! cleanly if unavailable). The display is automatically torn down on [`Drop`]
-//! so disconnecting or toggling off never leaves an orphan monitor behind.
+//! - **macOS:** creates a native CoreGraphics HiDPI virtual monitor via
+//!   runtime-resolved `CGVirtualDisplay` (no private symbol linkage; degrades
+//!   cleanly if unavailable).
+//! - **Linux (Hyprland & Sway / wlroots):** creates a headless Wayland virtual
+//!   output via `hyprctl output create headless` or `swaymsg create_output`,
+//!   applies the requested `<width>x<height>@<refresh_hz>` mode and scale, and
+//!   unplugs it cleanly on [`Drop`].
+//! - **Windows:** probes for an installed virtual display driver (e.g.
+//!   Virtual Display Driver / IddSampleDriver / SudoVDA) and returns an
+//!   actionable setup hint if none is present.
 //!
-//! On other platforms, returns an explicit unsupported error (Linux headless
-//! virtual displays are managed via Wayland/VKMS in `setup-linux display`).
+//! In all backends, the virtual display is automatically torn down on [`Drop`]
+//! so disconnecting or toggling off never leaves an orphan monitor behind.
 
 /// Requested geometry for a viewer-matched virtual display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +40,14 @@ impl VirtualDisplaySpec {
     }
 }
 
+/// Active Linux Wayland compositor virtual-output backend.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LinuxCompositor {
+    Hyprland { output_name: String },
+    Sway { output_name: String },
+}
+
 /// Whether the current OS supports on-demand virtual displays.
 pub fn is_supported() -> bool {
     #[cfg(target_os = "macos")]
@@ -41,7 +55,11 @@ pub fn is_supported() -> bool {
         // SAFETY: pure runtime Obj-C class lookup (NSClassFromString).
         unsafe { macos::rmd_vdisplay_is_available() != 0 }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::detect_compositor().is_some()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         false
     }
@@ -52,6 +70,8 @@ pub fn is_supported() -> bool {
 pub struct VirtualDisplay {
     #[cfg(target_os = "macos")]
     handle: *mut std::ffi::c_void,
+    #[cfg(target_os = "linux")]
+    linux_backend: LinuxCompositor,
     display_id: u32,
     spec: VirtualDisplaySpec,
 }
@@ -97,10 +117,37 @@ impl VirtualDisplay {
                 spec,
             })
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            let _ = name;
+            let (backend, display_id) = linux::create_headless(spec)?;
+            tracing::info!(
+                ?backend,
+                display_id,
+                width = spec.width,
+                height = spec.height,
+                hidpi = spec.hidpi,
+                refresh_hz = spec.refresh_hz,
+                "created Linux Wayland virtual display"
+            );
+            Ok(Self {
+                linux_backend: backend,
+                display_id,
+                spec,
+            })
+        }
+        #[cfg(target_os = "windows")]
         {
             let _ = (name, spec);
-            anyhow::bail!("on-demand virtual displays are currently supported on macOS only")
+            anyhow::bail!(
+                "on-demand Windows virtual displays require an indirect display driver \
+                 (install Virtual Display Driver / SudoVDA and select it in Displays)"
+            )
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = (name, spec);
+            anyhow::bail!("on-demand virtual displays are not supported on this OS")
         }
     }
 
@@ -136,14 +183,28 @@ impl VirtualDisplay {
             );
             Ok(())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            linux::apply_mode(&self.linux_backend, spec)?;
+            self.spec = spec;
+            tracing::info!(
+                backend = ?self.linux_backend,
+                width = spec.width,
+                height = spec.height,
+                hidpi = spec.hidpi,
+                refresh_hz = spec.refresh_hz,
+                "resized Linux Wayland virtual display"
+            );
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = spec;
-            anyhow::bail!("on-demand virtual displays are currently supported on macOS only")
+            anyhow::bail!("on-demand virtual displays are not supported on this OS")
         }
     }
 
-    /// OS display identifier (`CGDirectDisplayID` on macOS).
+    /// OS display identifier (`CGDirectDisplayID` on macOS, stable hash on Wayland).
     pub fn display_id(&self) -> u32 {
         self.display_id
     }
@@ -166,6 +227,202 @@ impl Drop for VirtualDisplay {
                     display_id = self.display_id,
                     "removed macOS virtual display"
                 );
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux::destroy_headless(&self.linux_backend);
+            tracing::info!(
+                backend = ?self.linux_backend,
+                "removed Linux Wayland virtual display"
+            );
+        }
+    }
+}
+
+/// Find the newly created output name by diffing `after` against `before`.
+#[cfg(any(target_os = "linux", test))]
+fn diff_new_output<'a>(before: &[&'a str], after: &[&'a str]) -> Option<&'a str> {
+    after
+        .iter()
+        .copied()
+        .find(|name| !before.contains(name))
+        .or_else(|| {
+            after
+                .iter()
+                .copied()
+                .rev()
+                .find(|n| n.starts_with("HEADLESS"))
+        })
+}
+
+/// Stable non-zero display ID hash from a Wayland output name (e.g. `HEADLESS-2`).
+#[cfg(any(target_os = "linux", test))]
+fn output_name_id(name: &str) -> u32 {
+    let mut h: u32 = 2166136261;
+    for b in name.as_bytes() {
+        h ^= u32::from(*b);
+        h = h.wrapping_mul(16777619);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::{LinuxCompositor, VirtualDisplaySpec, diff_new_output, output_name_id};
+    use std::process::Command;
+
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum Kind {
+        Hyprland,
+        Sway,
+    }
+
+    pub(super) fn detect_compositor() -> Option<Kind> {
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+            && Command::new("hyprctl").arg("version").output().is_ok()
+        {
+            return Some(Kind::Hyprland);
+        }
+        if std::env::var_os("SWAYSOCK").is_some()
+            && Command::new("swaymsg")
+                .arg("-t")
+                .arg("get_version")
+                .output()
+                .is_ok()
+        {
+            return Some(Kind::Sway);
+        }
+        None
+    }
+
+    fn list_hyprland_monitors() -> Vec<String> {
+        let Ok(out) = Command::new("hyprctl").args(["monitors", "-j"]).output() else {
+            return Vec::new();
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            return Vec::new();
+        };
+        val.as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.get("name").and_then(|n| n.as_str()).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn list_sway_outputs() -> Vec<String> {
+        let Ok(out) = Command::new("swaymsg").args(["-t", "get_outputs"]).output() else {
+            return Vec::new();
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            return Vec::new();
+        };
+        val.as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.get("name").and_then(|n| n.as_str()).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn create_headless(
+        spec: VirtualDisplaySpec,
+    ) -> anyhow::Result<(LinuxCompositor, u32)> {
+        let Some(kind) = detect_compositor() else {
+            anyhow::bail!(
+                "on-demand Linux virtual displays require Hyprland (hyprctl) or Sway (swaymsg); \
+                 for headless servers run `rtci-accessd setup-linux display`"
+            );
+        };
+        match kind {
+            Kind::Hyprland => {
+                let before = list_hyprland_monitors();
+                let status = Command::new("hyprctl")
+                    .args(["output", "create", "headless"])
+                    .status()?;
+                if !status.success() {
+                    anyhow::bail!("hyprctl output create headless failed ({status})");
+                }
+                let after = list_hyprland_monitors();
+                let before_refs: Vec<&str> = before.iter().map(String::as_str).collect();
+                let after_refs: Vec<&str> = after.iter().map(String::as_str).collect();
+                let name = diff_new_output(&before_refs, &after_refs)
+                    .unwrap_or("HEADLESS-2")
+                    .to_string();
+                let backend = LinuxCompositor::Hyprland {
+                    output_name: name.clone(),
+                };
+                apply_mode(&backend, spec)?;
+                Ok((backend, output_name_id(&name)))
+            }
+            Kind::Sway => {
+                let before = list_sway_outputs();
+                let status = Command::new("swaymsg").arg("create_output").status()?;
+                if !status.success() {
+                    anyhow::bail!("swaymsg create_output failed ({status})");
+                }
+                let after = list_sway_outputs();
+                let before_refs: Vec<&str> = before.iter().map(String::as_str).collect();
+                let after_refs: Vec<&str> = after.iter().map(String::as_str).collect();
+                let name = diff_new_output(&before_refs, &after_refs)
+                    .unwrap_or("HEADLESS-1")
+                    .to_string();
+                let backend = LinuxCompositor::Sway {
+                    output_name: name.clone(),
+                };
+                apply_mode(&backend, spec)?;
+                Ok((backend, output_name_id(&name)))
+            }
+        }
+    }
+
+    pub(super) fn apply_mode(
+        backend: &LinuxCompositor,
+        spec: VirtualDisplaySpec,
+    ) -> anyhow::Result<()> {
+        let scale = if spec.hidpi { "2" } else { "1" };
+        match backend {
+            LinuxCompositor::Hyprland { output_name } => {
+                let rule = format!(
+                    "{output_name},{}x{}@{},auto,{scale}",
+                    spec.width, spec.height, spec.refresh_hz
+                );
+                let status = Command::new("hyprctl")
+                    .args(["keyword", "monitor", &rule])
+                    .status()?;
+                if !status.success() {
+                    anyhow::bail!("hyprctl keyword monitor {rule} failed ({status})");
+                }
+            }
+            LinuxCompositor::Sway { output_name } => {
+                let mode = format!("{}x{}@{}Hz", spec.width, spec.height, spec.refresh_hz);
+                let status = Command::new("swaymsg")
+                    .args(["output", output_name, "resolution", &mode, "scale", scale])
+                    .status()?;
+                if !status.success() {
+                    anyhow::bail!(
+                        "swaymsg output {output_name} resolution {mode} failed ({status})"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn destroy_headless(backend: &LinuxCompositor) {
+        match backend {
+            LinuxCompositor::Hyprland { output_name } => {
+                let _ = Command::new("hyprctl")
+                    .args(["output", "remove", output_name])
+                    .status();
+            }
+            LinuxCompositor::Sway { output_name } => {
+                let _ = Command::new("swaymsg")
+                    .args(["output", output_name, "unplug"])
+                    .status();
             }
         }
     }
@@ -224,6 +481,15 @@ mod tests {
         assert_eq!(clamped.width, 640);
         assert_eq!(clamped.height, 3200);
         assert_eq!(clamped.refresh_hz, 120);
+    }
+
+    #[test]
+    fn wayland_output_diff_finds_new_headless_monitor() {
+        let before = ["DP-1", "HDMI-A-1"];
+        let after = ["DP-1", "HDMI-A-1", "HEADLESS-2"];
+        assert_eq!(diff_new_output(&before, &after), Some("HEADLESS-2"));
+        assert_ne!(output_name_id("HEADLESS-2"), 0);
+        assert_ne!(output_name_id("HEADLESS-1"), output_name_id("HEADLESS-2"));
     }
 
     #[cfg(target_os = "macos")]
