@@ -4,6 +4,31 @@ All notable changes to RTCI Access (formerly ReachMyDevice). Format loosely foll
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-26
+
+### Added
+- **Sharp Text (`4:4:4` `I444`) & `10-bit HDR10` (`P010`) video modes** (protocol MINOR 13):
+  added `ChromaMode` (`CHROMA_MODE_YUV420` / `CHROMA_MODE_YUV444`) and `hdr10` toggles to
+  `SetQuality` and the web viewer settings drawer, negotiating full-chroma `4:4:4` encoding for
+  razor-sharp IDE/terminal text and `10-bit HDR10` (HEVC Main10 / Main44410 + BT.2020 PQ
+  metadata) with automatic fallback to `4:2:0` / 8-bit SDR when unsupported by the active
+  hardware encoder or browser (#72).
+- **1-click scrubbed `FlightRecorder` Download Diagnostics Bundle** (protocol MINOR 13): added
+  `RequestDiagnostics` / `DiagnosticsChunk` (`<= 16 KiB` chunked control-channel export) and a
+  web-viewer **Download Diagnostics** button that combines host-side `rtci` `FlightRecorder`
+  telemetry with scrubbed `chrome://webrtc-internals` JSON (falling back cleanly to browser-only
+  diagnostics on older hosts) (#72).
+
+### Changed
+- **Upgraded `rtci` workspace crates to `1.5.1`**: bumped `rtci`, `rtci-dtls`, `rtci-stream-driver`,
+  `rtci-capture`, `rtci-audio`, and `rtci-video` across the root workspace, `fuzz/`, and
+  `apps/web-viewer/` lockfiles to `1.5.1` (#72).
+
+### Fixed
+- **Windows host build with `rtci-capture 1.5.1`**: gated `rtci-capture`'s `screen` feature to
+  Unix targets so Windows continues using native DXGI Desktop Duplication / GDI `win_capture`
+  cleanly (#72).
+
 ## [0.13.0] - 2026-12-24
 
 ### Added
