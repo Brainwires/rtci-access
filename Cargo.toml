@@ -57,7 +57,10 @@ rmd-input = { path = "crates/input" }
 rmd-ipc = { path = "crates/ipc" }
 rmd-session = { path = "crates/session" }
 # upstream rtci media/capture crates (1.5.1)
-rtci-capture = { version = "1.5.1", default-features = false, features = ["synthetic", "screen", "scale", "convert"] }
+# `screen` is enabled only on non-Windows targets in member crates because
+# Windows uses `rmd-session::win_capture` (DXGI Desktop Duplication + GDI) and
+# `rtci-capture 1.5.1`'s Windows `screen` module has an upstream `Send` bug.
+rtci-capture = { version = "1.5.1", default-features = false, features = ["synthetic", "scale", "convert"] }
 rtci-audio = { version = "1.5.1", default-features = false }
 rtci-video = { version = "1.5.1", default-features = false }
 # Relay-entitlement seam: the open-source default is `AllowAll`; a private plugin

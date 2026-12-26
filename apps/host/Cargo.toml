@@ -63,3 +63,4 @@ av1 = ["rmd-session/av1"]
 # (termios on /dev/tty).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rtci-capture = { workspace = true, features = ["screen"] }

@@ -86,6 +86,7 @@ base64 = "0.22"
 # section, so the host's token refresh can't race a concurrent `rmdd set`.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rtci-capture = { workspace = true, features = ["screen"] }
 
 # OS keyring for the identity-key wrapping passphrase (identity.rs): the key file
 # is encrypted at rest BY DEFAULT, with the random passphrase held by the
