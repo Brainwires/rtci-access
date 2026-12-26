@@ -55,6 +55,10 @@ message Envelope {
     // Web Gamepad API state snapshot forwarded from viewer to host
     // (added in MINOR 12; older hosts ignore unknown fields).
     GamepadState gamepad = 32;
+    // Diagnostics bundle export (added in MINOR 13; older hosts ignore unknown
+    // fields and the viewer falls back cleanly to browser-only diagnostics).
+    RequestDiagnostics request_diagnostics = 33;
+    DiagnosticsChunk diagnostics_chunk = 34;
   }
 }
 
@@ -363,6 +367,16 @@ enum QualityMode {
   QUALITY_MODE_CRISP = 2;
 }
 
+// Chroma subsampling preference for the host encoder (added in MINOR 13).
+enum ChromaMode {
+  // Default 4:2:0 subsampling (widest browser/hardware compatibility).
+  CHROMA_MODE_YUV420 = 0;
+  // Full 4:4:4 chroma (I444 / HEVC Main 4:4:4 / AV1 High 4:4:4) for razor-sharp
+  // colored text in IDEs, terminals, and CAD; falls back cleanly to 4:2:0 when
+  // unsupported by the active codec or hardware encoder.
+  CHROMA_MODE_YUV444 = 1;
+}
+
 // Viewer -> host: adjust stream bandwidth ceiling, FPS cap, and quality/latency
 // bias live without reconnecting. Zero values restore the host's default.
 message SetQuality {
@@ -373,6 +387,11 @@ message SetQuality {
   uint32 max_fps = 2;
   // Quality/latency bias.
   QualityMode mode = 3;
+  // Chroma subsampling preference (added in MINOR 13; default 0 = 4:2:0).
+  ChromaMode chroma = 4;
+  // Prefer 10-bit HDR10 (P010 / HEVC Main10 or Main44410 + BT.2020 PQ metadata)
+  // when supported by the active encoder (added in MINOR 13; default false = 8-bit SDR).
+  bool hdr10 = 5;
 }
 
 // --- Viewer-matched virtual display (added in MINOR 11) --------------------
@@ -407,4 +426,23 @@ message GamepadState {
   repeated float axes = 4;
   // Analog trigger pressures in [0.0, 1.0]: [lt, rt].
   repeated float triggers = 5;
+}
+
+// --- Diagnostics bundle export (added in MINOR 13) -------------------------
+
+// Viewer -> host: request a scrubbed host-side FlightRecorder +
+// chrome://webrtc-internals JSON diagnostics snapshot.
+message RequestDiagnostics {
+  // Monotonic viewer request id echoed in DiagnosticsChunk responses.
+  uint32 request_id = 1;
+}
+
+// Host -> viewer: one chunk of the UTF-8 JSON diagnostics snapshot
+// (chunked <= 16 KiB to avoid SCTP message-size limits and control-channel
+// head-of-line blocking). `total_chunks == 0` signals export unavailable.
+message DiagnosticsChunk {
+  uint32 request_id = 1;
+  uint32 chunk_index = 2;
+  uint32 total_chunks = 3;
+  bytes data = 4;
 }

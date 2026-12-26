@@ -38,13 +38,14 @@ use crate::{
 };
 use anyhow::Context;
 use bytes::{Bytes, BytesMut};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::error::TryRecvError;
 
@@ -56,6 +57,10 @@ use rtci::interceptor::{
 };
 use rtci::media::io::sample_builder::SampleBuilder;
 use rtci::media_stream::MediaStreamTrack;
+use rtci::observability::{
+    ApiCallKind, FlightRecorder, FlightRecorderConfig, FlightReplayer, FlightRole, RTCEventLog,
+    RTCEventLogRecord, SessionHeader, WebRtcInternalsConfig, WebRtcInternalsExporter,
+};
 use rtci::peer_connection::configuration::interceptor_registry::{
     DefaultInterceptorOptions, register_default_interceptors_with_handles,
     register_default_interceptors_with_options,
@@ -75,6 +80,7 @@ use rtci::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
 use rtci::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use rtci::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtci::rtp::codec::h264::H264Packet;
+use rtci::rtp::extension::color_space_extension::{ColorSpaceExtension, HdrMetadata};
 use rtci::rtp::extension::playout_delay_extension::PlayoutDelayExtension;
 use rtci::rtp::packetizer::{Packetizer, new_packetizer};
 use rtci::rtp_transceiver::rtp_sender::{
@@ -83,9 +89,10 @@ use rtci::rtp_transceiver::rtp_sender::{
 };
 use rtci::rtp_transceiver::{RTCRtpSenderId, RTCRtpTransceiverInit, SSRC};
 use rtci::sansio::Protocol;
-use rtci::sdp::extmap::PLAYOUT_DELAY_URI;
+use rtci::sdp::extmap::{COLOR_SPACE_URI, PLAYOUT_DELAY_URI};
+use rtci::shared::marshal::Marshal;
 use rtci::statistics::StatsSelector;
-use rtci::statistics::report::RTCStatsReportEntry;
+use rtci::statistics::report::{RTCStatsReport, RTCStatsReportEntry};
 use rtci_stream_driver::peer::{PeerDriver, PeerDriverConfig};
 use rtci_stream_driver::runtime::{Runtime, TokioRuntime};
 use rtci_stream_driver::sockets::{AddressSelection, PortRange};
@@ -136,6 +143,65 @@ const RELEASE_LINGER: Duration = Duration::from_secs(1);
 const PACER_QUEUE_TIME_LIMIT: Duration = Duration::from_millis(400);
 /// Minimum interval between host recovery keyframes triggered by pacer discards.
 const PACER_DISCARD_KF_COOLDOWN: Duration = Duration::from_secs(2);
+/// Bounded memory budget for the host's scrubbed `FlightRecorder` ring buffer.
+const FLIGHT_RECORDER_MAX_BYTES: usize = 512 * 1024;
+/// Maximum `RTCEventLogRecord` entries retained in memory for diagnostics export.
+const MAX_EVENT_LOG_RECORDS: usize = 1024;
+/// Maximum rolling `RTCStatsReport` snapshots retained for `webrtc-internals` export (1 Hz).
+const MAX_STATS_SNAPSHOTS: usize = 60;
+/// Interval between periodic `RTCStatsReport` snapshots for diagnostics export.
+const STATS_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Current wall-clock time in Unix milliseconds (best effort; 0 if clock precedes epoch).
+fn wall_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Standard HDR10 1000-nit RTP `color-space` header extension (BT.2020 primaries,
+/// SMPTE ST 2084 PQ transfer, BT.2020 NCL matrix, limited range, 1000-nit mastering display).
+fn hdr10_color_space_extension() -> ColorSpaceExtension {
+    ColorSpaceExtension {
+        primaries: 9, // BT.2020
+        transfer: 16, // SMPTE ST 2084 (PQ / HDR10)
+        matrix: 9,    // BT.2020 NCL
+        range: 1,     // Limited (studio swing)
+        chroma_siting_horizontal: 0,
+        chroma_siting_vertical: 0,
+        hdr_metadata: Some(HdrMetadata {
+            primary_r_x: 34_000,
+            primary_r_y: 16_000,
+            primary_g_x: 13_250,
+            primary_g_y: 34_500,
+            primary_b_x: 7_500,
+            primary_b_y: 3_000,
+            white_point_x: 15_635,
+            white_point_y: 16_450,
+            luminance_max: 1_000,
+            luminance_min: 50,
+            max_content_light_level: 1_000,
+            max_frame_average_light_level: 400,
+        }),
+    }
+}
+
+/// Build a scrubbed `FlightRecorder` for a new peer connection session.
+fn new_flight_recorder(is_host: bool, created_unix_ms: u64) -> FlightRecorder {
+    let config = FlightRecorderConfig::new(FLIGHT_RECORDER_MAX_BYTES).with_scrub_payloads(true);
+    let header = SessionHeader {
+        seed: 0,
+        role: if is_host {
+            FlightRole::Offerer
+        } else {
+            FlightRole::Answerer
+        },
+        created_unix_ms,
+        profile: format!("rtci-access/{}", env!("CARGO_PKG_VERSION")),
+    };
+    FlightRecorder::with_header(config, header)
+}
 
 /// Run the driver loop on this (the transport) thread until [`DriverCmd::Shutdown`]
 /// or until the command channel closes: a current-thread tokio runtime, the
@@ -221,11 +287,18 @@ pub(crate) async fn run_on(
         // the driver's gathering; candidates trickle as `OnIceCandidateEvent`s.
         if config.role == TransportRole::Host {
             let now = driver.runtime().now();
+            let ts_us = state.elapsed_us(now);
+            state
+                .flight_recorder
+                .record_api_call(ts_us, ApiCallKind::CreateOffer);
             let offer = driver.pc_mut().create_offer(None).context("create offer")?;
             driver
                 .pc_mut()
                 .set_local_description(now, offer.clone())
                 .context("set local offer")?;
+            state
+                .flight_recorder
+                .record_api_call(ts_us, ApiCallKind::SetLocalDescription(offer.sdp.clone()));
             log_video_codecs("local offer", &offer.sdp);
             emit_session(&event_tx, &offer)?;
         }
@@ -477,6 +550,15 @@ fn host_session(
             None,
         )
         .context("register playout-delay header extension")?;
+    media_engine
+        .register_header_extension(
+            RTCRtpHeaderExtensionCapability {
+                uri: COLOR_SPACE_URI.to_owned(),
+            },
+            RtpCodecKind::Video,
+            None,
+        )
+        .context("register color-space header extension")?;
     let primary_codec = codecs[0].clone();
 
     // Interceptor chain: default SDP/codec set (keeps Safari-compatible H.264
@@ -538,6 +620,8 @@ fn host_session(
         .with_interceptor_registry(registry)
         .build(now)
         .context("build host peer connection")?;
+    pc.enable_event_log(now, MAX_EVENT_LOG_RECORDS);
+    let created_unix_ms = wall_unix_ms();
 
     // Add the video send track (its SSRC drives the packetizer) and the reliable
     // ordered control data channel *before* creating the offer, so both are
@@ -609,8 +693,15 @@ fn host_session(
         negotiated_video_codec: negotiated_video_codec.clone(),
         pacer_paused: pacer_paused.clone(),
         playout_delay: playout_delay_for_rtt_ms(None),
+        hdr_color_space: false,
         last_rtt_poll: None,
+        last_stats_poll: None,
         last_pacer_discard_kf: None,
+        session_start: now,
+        session_start_unix_us: created_unix_ms.saturating_mul(1_000),
+        flight_recorder: new_flight_recorder(true, created_unix_ms),
+        event_log_records: VecDeque::with_capacity(128),
+        stats_snapshots: VecDeque::with_capacity(MAX_STATS_SNAPSHOTS),
         is_host: true,
         negotiated_once: false,
         rebuild: false,
@@ -679,6 +770,8 @@ fn viewer_session(
         .with_interceptor_registry(registry)
         .build(now)
         .context("build viewer peer connection")?;
+    pc.enable_event_log(now, MAX_EVENT_LOG_RECORDS);
+    let created_unix_ms = wall_unix_ms();
 
     // Receive one video track.
     pc.add_transceiver_from_kind(RtpCodecKind::Video, Some(RTCRtpTransceiverInit::recvonly()))
@@ -713,8 +806,15 @@ fn viewer_session(
         negotiated_video_codec: negotiated_video_codec.clone(),
         pacer_paused: pacer_paused.clone(),
         playout_delay: playout_delay_for_rtt_ms(None),
+        hdr_color_space: false,
         last_rtt_poll: None,
+        last_stats_poll: None,
         last_pacer_discard_kf: None,
+        session_start: now,
+        session_start_unix_us: created_unix_ms.saturating_mul(1_000),
+        flight_recorder: new_flight_recorder(false, created_unix_ms),
+        event_log_records: VecDeque::with_capacity(128),
+        stats_snapshots: VecDeque::with_capacity(MAX_STATS_SNAPSHOTS),
         is_host: false,
         negotiated_once: false,
         rebuild: false,
@@ -857,10 +957,25 @@ struct RoleState {
     /// Current RTT-adaptive `playout-delay` RTP header extension stamped on
     /// outbound video packets (`0/0` ms on LAN/Tailscale).
     playout_delay: PlayoutDelayExtension,
+    /// When `true`, stamp BT.2020 PQ HDR10 `color-space` RTP header extensions
+    /// on outbound video keyframes (when negotiated in SDP).
+    hdr_color_space: bool,
     /// Last virtual/wall instant we polled ICE RTT for `playout_delay` updates.
     last_rtt_poll: Option<Instant>,
+    /// Last virtual/wall instant we captured a rolling `RTCStatsReport` snapshot.
+    last_stats_poll: Option<Instant>,
     /// Last time a pacer discard triggered a recovery keyframe (rate-limited).
     last_pacer_discard_kf: Option<Instant>,
+    /// Session creation instant (monotonic, matching the runtime's clock).
+    session_start: Instant,
+    /// Session creation wall-clock timestamp in Unix microseconds.
+    session_start_unix_us: u64,
+    /// Bounded-memory scrubbed `FlightRecorder` ring buffer (`scrub_payloads: true`).
+    flight_recorder: FlightRecorder,
+    /// Bounded rolling buffer of drained `rtci` event-log records.
+    event_log_records: VecDeque<RTCEventLogRecord>,
+    /// Bounded rolling buffer of 1 Hz `RTCStatsReport` snapshots `(ts_us, report)`.
+    stats_snapshots: VecDeque<(u64, RTCStatsReport)>,
 
     // --- reconnect bookkeeping --------------------------------------------
     /// True on the host (offerer). The host rebuilds the session on connection
@@ -876,6 +991,119 @@ struct RoleState {
     /// Viewer only: an offer to apply immediately on the rebuilt PC (the offer
     /// that triggered the rebuild). `None` means "wait for the host's new offer".
     pending_offer: Option<String>,
+}
+
+impl RoleState {
+    fn elapsed_us(&self, now: Instant) -> u64 {
+        u64::try_from(
+            now.saturating_duration_since(self.session_start)
+                .as_micros(),
+        )
+        .unwrap_or(u64::MAX)
+    }
+
+    fn drain_event_log(&mut self, pc: &mut RTCPeerConnection) {
+        while let Some(rec) = pc.poll_event_log() {
+            if self.event_log_records.len() >= MAX_EVENT_LOG_RECORDS {
+                self.event_log_records.pop_front();
+            }
+            self.event_log_records.push_back(rec);
+        }
+    }
+
+    fn push_stats_snapshot(&mut self, now: Instant, report: RTCStatsReport) {
+        let ts_us = self.elapsed_us(now);
+        if self.stats_snapshots.len() >= MAX_STATS_SNAPSHOTS {
+            self.stats_snapshots.pop_front();
+        }
+        self.stats_snapshots.push_back((ts_us, report));
+    }
+
+    /// Export a scrubbed diagnostics JSON bundle containing the `FlightRecorder`
+    /// summary plus a Chrome `chrome://webrtc-internals` JSON document.
+    fn export_diagnostics_json(&mut self, pc: &mut RTCPeerConnection, now: Instant) -> String {
+        self.drain_event_log(pc);
+        let fresh_report = pc.get_stats(now, StatsSelector::None);
+        self.push_stats_snapshot(now, fresh_report);
+        let snapshots = self.stats_snapshots.make_contiguous();
+
+        let event_log = RTCEventLog::from_records(
+            Some(self.session_start_unix_us),
+            self.event_log_records.iter().cloned().collect(),
+        );
+        let trace = self.flight_recorder.snapshot();
+        let summary = FlightReplayer::new(trace.clone()).summary();
+
+        let cfg = WebRtcInternalsConfig {
+            peer_connection_id: "1-1".to_owned(),
+            url: if self.is_host {
+                "rtci-access://host".to_owned()
+            } else {
+                "rtci-access://viewer".to_owned()
+            },
+            user_agent: format!("rtci-access/{}", env!("CARGO_PKG_VERSION")),
+            start_unix_micros: self.session_start_unix_us,
+            pretty: false,
+            ..WebRtcInternalsConfig::default()
+        };
+        let internals_str = WebRtcInternalsExporter::new(cfg).export_json(
+            Some(&event_log),
+            snapshots,
+            Some(&trace),
+        );
+        let internals_val: serde_json::Value = match serde_json::from_str(&internals_str) {
+            Ok(v) => v,
+            Err(_) => serde_json::Value::String(internals_str),
+        };
+
+        let codec_name =
+            match VideoCodec::from_u8(self.negotiated_video_codec.load(Ordering::Relaxed)) {
+                VideoCodec::H264 => "h264",
+                VideoCodec::Av1 => "av1",
+                VideoCodec::H265 => "h265",
+            };
+        let anomalies: Vec<serde_json::Value> = summary
+            .anomalies
+            .iter()
+            .map(|a| {
+                serde_json::json!({
+                    "ts_us": a.ts_us,
+                    "kind": format!("{:?}", a.kind),
+                })
+            })
+            .collect();
+
+        serde_json::json!({
+            "schema": "rtci-access-host-diagnostics-v1",
+            "scrubbed": trace.scrubbed(),
+            "engine": format!("rtci-access/{}", env!("CARGO_PKG_VERSION")),
+            "negotiated": {
+                "video_codec": codec_name,
+                "h264_high_profile": self.negotiated_high_profile.load(Ordering::Relaxed),
+                "hdr10_color_space": self.hdr_color_space,
+                "target_bitrate_bps": self.bitrate_bps.load(Ordering::Relaxed),
+                "max_bitrate_bps": self.max_bitrate_bps,
+                "pacer_paused": self.pacer_paused.load(Ordering::Relaxed),
+                "playout_delay_ms": [
+                    self.playout_delay.min_delay * 10,
+                    self.playout_delay.max_delay * 10,
+                ],
+            },
+            "flight_recorder": {
+                "scrubbed": trace.scrubbed(),
+                "records": trace.records().len(),
+                "pinned_records": trace.pinned_count(),
+                "used_bytes": self.flight_recorder.used_bytes(),
+                "max_bytes": self.flight_recorder.max_bytes(),
+                "evicted_records": trace.evicted_records(),
+                "duration_us": summary.duration_us,
+                "api_calls": summary.api_calls,
+                "anomalies": anomalies,
+            },
+            "webrtc_internals": internals_val,
+        })
+        .to_string()
+    }
 }
 
 /// What the [`event_loop`] returns to its owner ([`run_on`]).
@@ -1010,8 +1238,10 @@ async fn event_loop(
 
         // 4b. Adapt outbound `playout-delay` RTP header extension to the active
         //     ICE candidate pair's RTT (0/0 ms on LAN/Tailscale, relaxing only
-        //     on higher-RTT WAN/cellular links).
+        //     on higher-RTT WAN/cellular links), record BWE samples in the
+        //     FlightRecorder, and capture 1 Hz stats snapshots for diagnostics.
         let now = driver.runtime().now();
+        state.drain_event_log(driver.pc_mut());
         if state.is_host
             && connected
             && state
@@ -1030,6 +1260,27 @@ async fn event_loop(
                 );
                 state.playout_delay = next_pd;
             }
+            let ts_us = state.elapsed_us(now);
+            let target_bps = u64::from(state.bitrate_bps.load(Ordering::Relaxed));
+            let rtt_us = rtt_ms.map(|ms| (ms * 1000.0) as u64).unwrap_or(0);
+            let loss_q8 = state
+                .gcc
+                .as_ref()
+                .and_then(|g| g.stats().packet_loss)
+                .map(|loss| (loss.clamp(0.0, 1.0) * 255.0).round() as u8)
+                .unwrap_or(0);
+            state
+                .flight_recorder
+                .record_bwe_sample(ts_us, target_bps, rtt_us, loss_q8, 0);
+        }
+        if connected
+            && state
+                .last_stats_poll
+                .is_none_or(|t| now.saturating_duration_since(t) >= STATS_SNAPSHOT_INTERVAL)
+        {
+            state.last_stats_poll = Some(now);
+            let report = driver.pc_mut().get_stats(now, StatsSelector::None);
+            state.push_stats_snapshot(now, report);
         }
 
         // 5. The viewer's sample builder gives a gap up after its wait bound; drive
@@ -1100,8 +1351,7 @@ fn handle_command(
             is_keyframe,
             ts_micros,
         } => {
-            let _ = is_keyframe; // the packetizer doesn't need the flag
-            send_video(driver.pc_mut(), state, &annexb, ts_micros, now);
+            send_video(driver.pc_mut(), state, &annexb, is_keyframe, ts_micros, now);
         }
         DriverCmd::Data(bytes) => send_data(driver.pc_mut(), state, &bytes, now),
         DriverCmd::Signal(msg) => {
@@ -1112,6 +1362,10 @@ fn handle_command(
         DriverCmd::IceRestart => {
             // Host-initiated recovery: rebuild the session with a fresh offer.
             if state.is_host {
+                let ts_us = state.elapsed_us(now);
+                state
+                    .flight_recorder
+                    .record_api_call(ts_us, ApiCallKind::RestartIce);
                 state.rebuild = true;
                 tracing::info!("transport: session rebuild requested");
             }
@@ -1140,6 +1394,25 @@ fn handle_command(
                     "transport: updated video bitrate ceiling"
                 );
             }
+        }
+        DriverCmd::SetHdrColorSpace(enabled) => {
+            if state.is_host && state.hdr_color_space != enabled {
+                state.hdr_color_space = enabled;
+                let ts_us = state.elapsed_us(now);
+                state.flight_recorder.record_state_marker(
+                    ts_us,
+                    "colorSpace",
+                    if enabled { "hdr10-bt2020-pq" } else { "sdr" },
+                );
+                tracing::info!(
+                    hdr10 = enabled,
+                    "transport: updated RTP color-space signaling"
+                );
+            }
+        }
+        DriverCmd::ExportDiagnostics(reply) => {
+            let json = state.export_diagnostics_json(driver.pc_mut(), now);
+            let _ = reply.send(json);
         }
         DriverCmd::Shutdown(done) => return CommandOutcome::Shutdown(done),
         #[cfg(test)]
@@ -1193,6 +1466,7 @@ fn send_video(
     pc: &mut RTCPeerConnection,
     state: &mut RoleState,
     annexb: &Bytes,
+    is_keyframe: bool,
     ts_micros: u64,
     now: Instant,
 ) {
@@ -1227,9 +1501,35 @@ fn send_video(
     let payload_type = video.payload_type;
     let sender_id = video.sender_id;
     let playout_delay = state.playout_delay;
-    for mut packet in packets {
+    let hdr_ext: Option<(u8, Bytes)> = if state.hdr_color_space && is_keyframe {
+        pc.rtp_sender(sender_id)
+            .and_then(|mut s| {
+                s.get_parameters()
+                    .rtp_parameters
+                    .header_extensions
+                    .iter()
+                    .find(|e| e.uri == COLOR_SPACE_URI)
+                    .and_then(|e| u8::try_from(e.id).ok())
+            })
+            .and_then(|id| {
+                hdr10_color_space_extension()
+                    .marshal()
+                    .ok()
+                    .map(|raw| (id, raw.freeze()))
+            })
+    } else {
+        None
+    };
+    for (idx, mut packet) in packets.into_iter().enumerate() {
         packet.header.ssrc = ssrc;
         packet.header.payload_type = payload_type;
+        // Attach the HDR10 `color-space` header extension on the first packet
+        // of keyframes (matching libwebrtc/WebRTC convention).
+        if idx == 0
+            && let Some((ext_id, ref raw)) = hdr_ext
+        {
+            let _ = packet.header.set_extension_upgrading(ext_id, raw.clone());
+        }
         if let Some(mut sender) = pc.rtp_sender(sender_id)
             && let Err(e) = sender.write_rtp_with_playout_delay(now, packet, playout_delay)
         {
@@ -1286,15 +1586,26 @@ fn apply_signal(
             // Viewer path: apply the remote offer and answer it. Setting the local
             // answer starts the driver's gathering; our candidates trickle as
             // `OnIceCandidateEvent`s.
+            let ts_us = state.elapsed_us(now);
             let offer: RTCSessionDescription =
                 serde_json::from_str(&json).context("parse remote offer")?;
+            let offer_sdp = offer.sdp.clone();
             pc.set_remote_description(now, offer)
                 .context("set remote offer")?;
+            state
+                .flight_recorder
+                .record_api_call(ts_us, ApiCallKind::SetRemoteDescription(offer_sdp));
             state.remote_description_set = true;
 
+            state
+                .flight_recorder
+                .record_api_call(ts_us, ApiCallKind::CreateAnswer);
             let answer = pc.create_answer(None).context("create answer")?;
             pc.set_local_description(now, answer.clone())
                 .context("set local answer")?;
+            state
+                .flight_recorder
+                .record_api_call(ts_us, ApiCallKind::SetLocalDescription(answer.sdp.clone()));
             emit_session(event_tx, &answer)?;
 
             state.negotiated_once = true;
@@ -1320,11 +1631,16 @@ fn apply_signal(
             }
 
             // Host path: apply the remote answer.
+            let ts_us = state.elapsed_us(now);
             let answer: RTCSessionDescription =
                 serde_json::from_str(&json).context("parse remote answer")?;
             log_video_codecs("remote answer", &answer.sdp);
+            let answer_sdp = answer.sdp.clone();
             pc.set_remote_description(now, answer)
                 .context("set remote answer")?;
+            state
+                .flight_recorder
+                .record_api_call(ts_us, ApiCallKind::SetRemoteDescription(answer_sdp));
             if let Some(video) = state.video.as_mut()
                 && let Some(negotiated) = pc
                     .rtp_sender(video.sender_id)
@@ -1369,6 +1685,17 @@ fn apply_signal(
                     high_profile = high,
                     "transport(host): negotiated outbound video codec"
                 );
+                state.flight_recorder.record_state_marker(
+                    ts_us,
+                    "videoCodec",
+                    format!(
+                        "{:?} pt={} high={} fmtp={}",
+                        negotiated_codec,
+                        negotiated.payload_type,
+                        high,
+                        negotiated.rtp_codec.sdp_fmtp_line
+                    ),
+                );
             }
             state.remote_description_set = true;
             state.negotiated_once = true;
@@ -1377,6 +1704,10 @@ fn apply_signal(
         SignalMsg::Candidate(candidate) => {
             // `add_remote_candidate` requires the remote description to be set.
             // If it hasn't arrived yet, buffer and replay after it does.
+            let ts_us = state.elapsed_us(now);
+            state
+                .flight_recorder
+                .record_api_call(ts_us, ApiCallKind::AddIceCandidate(candidate.clone()));
             if state.remote_description_set {
                 if let Err(e) = pc.add_remote_candidate(RTCIceCandidateInit {
                     candidate,
@@ -1422,55 +1753,64 @@ fn drain_events(
         tracing::debug!(?event, "transport: driver event");
     }
     while let Some(event) = driver.poll_event() {
+        let now = driver.runtime().now();
         match event {
-            RTCPeerConnectionEvent::OnConnectionStateChangeEvent(s) => match s {
-                RTCPeerConnectionState::Connected => {
-                    if !*connected {
-                        *connected = true;
-                        let (local_fingerprint, remote_fingerprint) =
-                            session_fingerprints(driver.pc_mut());
-                        let _ = event_tx.send(TransportEvent::Connected {
-                            local_fingerprint,
-                            remote_fingerprint,
-                        });
+            RTCPeerConnectionEvent::OnConnectionStateChangeEvent(s) => {
+                let ts_us = state.elapsed_us(now);
+                state.flight_recorder.record_state_marker(
+                    ts_us,
+                    "connectionState",
+                    format!("{s:?}"),
+                );
+                match s {
+                    RTCPeerConnectionState::Connected => {
+                        if !*connected {
+                            *connected = true;
+                            let (local_fingerprint, remote_fingerprint) =
+                                session_fingerprints(driver.pc_mut());
+                            let _ = event_tx.send(TransportEvent::Connected {
+                                local_fingerprint,
+                                remote_fingerprint,
+                            });
+                        }
                     }
-                }
-                // Connection lost. A browser reload (or any reconnect) brings a
-                // fresh DTLS/SCTP association that can't be grafted onto this peer
-                // connection, so we tear it down and rebuild rather than ICE-
-                // restart. The host emits a fresh offer immediately; the viewer
-                // rebuilds and waits for it.
-                //
-                // `Failed` is terminal (dead ICE), so we rebuild even when the
-                // session never reached `Connected` — otherwise a host waiting
-                // with no viewer would park on a dead peer connection.
-                // `Closed` only happens when the session was shut down, so rebuild
-                // once a session was live.
-                //
-                // Do NOT tear down immediately on `Disconnected`: RFC 7675 consent
-                // marks a pair `Disconnected` after 5 s of missed STUN responses,
-                // which can recover on its own (and the browser viewer also waits
-                // for `Failed` before reconnecting). Killing the host PC on
-                // `Disconnected` broke self-healing and stranded the browser on a
-                // dead connection until its own ICE timed out to `Failed`.
-                RTCPeerConnectionState::Disconnected if *connected => {
-                    tracing::warn!(
-                        "transport: ICE temporarily disconnected; waiting for self-heal or Failed"
-                    );
-                }
-                RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
-                    if *connected || matches!(s, RTCPeerConnectionState::Failed) =>
-                {
-                    let was_connected = *connected;
-                    *connected = false;
-                    if was_connected {
-                        let _ = event_tx.send(TransportEvent::Disconnected);
+                    // Connection lost. A browser reload (or any reconnect) brings a
+                    // fresh DTLS/SCTP association that can't be grafted onto this peer
+                    // connection, so we tear it down and rebuild rather than ICE-
+                    // restart. The host emits a fresh offer immediately; the viewer
+                    // rebuilds and waits for it.
+                    //
+                    // `Failed` is terminal (dead ICE), so we rebuild even when the
+                    // session never reached `Connected` — otherwise a host waiting
+                    // with no viewer would park on a dead peer connection.
+                    // `Closed` only happens when the session was shut down, so rebuild
+                    // once a session was live.
+                    //
+                    // Do NOT tear down immediately on `Disconnected`: RFC 7675 consent
+                    // marks a pair `Disconnected` after 5 s of missed STUN responses,
+                    // which can recover on its own (and the browser viewer also waits
+                    // for `Failed` before reconnecting). Killing the host PC on
+                    // `Disconnected` broke self-healing and stranded the browser on a
+                    // dead connection until its own ICE timed out to `Failed`.
+                    RTCPeerConnectionState::Disconnected if *connected => {
+                        tracing::warn!(
+                            "transport: ICE temporarily disconnected; waiting for self-heal or Failed"
+                        );
                     }
-                    state.rebuild = true;
-                    tracing::warn!(state = ?s, "transport: session torn down; rebuilding");
+                    RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+                        if *connected || matches!(s, RTCPeerConnectionState::Failed) =>
+                    {
+                        let was_connected = *connected;
+                        *connected = false;
+                        if was_connected {
+                            let _ = event_tx.send(TransportEvent::Disconnected);
+                        }
+                        state.rebuild = true;
+                        tracing::warn!(state = ?s, "transport: session torn down; rebuilding");
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             RTCPeerConnectionEvent::OnIceCandidateEvent(ice) => {
                 // `None` = gathering complete; we never signal end-of-candidates.
                 let Some(candidate) = ice.candidate else {
@@ -1496,6 +1836,10 @@ fn drain_events(
             // Which path the session runs on (host/srflx/relay) — the first thing
             // to know when a remote session is slow or drops.
             RTCPeerConnectionEvent::OnSelectedCandidatePairChange(pair) => {
+                let ts_us = state.elapsed_us(now);
+                state
+                    .flight_recorder
+                    .record_state_marker(ts_us, "candidatePair", pair.to_string());
                 tracing::info!(%pair, "transport: selected candidate pair");
             }
             RTCPeerConnectionEvent::OnPacerDiscard {
@@ -1506,6 +1850,14 @@ fn drain_events(
                 ..
             } => {
                 if state.is_host {
+                    let ts_us = state.elapsed_us(now);
+                    state.flight_recorder.record_state_marker(
+                        ts_us,
+                        "pacerDiscard",
+                        format!(
+                            "frames={frames} packets={packets} octets={octets} target_bps={target_bitrate:.0}"
+                        ),
+                    );
                     if target_bitrate.is_finite() && target_bitrate > 0.0 {
                         let bps = (target_bitrate.min(f64::from(u32::MAX)) as u32)
                             .min(state.max_bitrate_bps)

@@ -429,6 +429,16 @@
       </div>
     </div>
     <div class="setrow">
+      <div class="setlabel"><div class="setname">Sharp Text (4:4:4)</div>
+        <div class="setdesc">Full chroma resolution for razor-sharp IDE &amp; terminal text (falls back to 4:2:0 when unsupported).</div></div>
+      <label class="switch"><input type="checkbox" id="setchroma444"><span class="track"></span><span class="thumb"></span></label>
+    </div>
+    <div class="setrow">
+      <div class="setlabel"><div class="setname">10-bit HDR</div>
+        <div class="setdesc">10-bit P010 / HEVC Main10 HDR10 color pipeline when supported by host &amp; browser.</div></div>
+      <label class="switch"><input type="checkbox" id="sethdr10"><span class="track"></span><span class="thumb"></span></label>
+    </div>
+    <div class="setrow">
       <div class="setlabel"><div class="setname">Drag-select trigger</div>
         <div class="setdesc">How a text-selection drag is armed on touch.</div></div>
       <div class="seg" id="setdrag"><button data-m="longpress">Long-press</button><button data-m="doubletap">Double-tap</button></div>
@@ -437,6 +447,11 @@
       <div class="setlabel"><div class="setname">Confirm before leaving</div>
         <div class="setdesc">Ask for confirmation when you leave a session.</div></div>
       <label class="switch"><input type="checkbox" id="setexitconfirm"><span class="track"></span><span class="thumb"></span></label>
+    </div>
+    <div class="setrow">
+      <div class="setlabel"><div class="setname">Diagnostics bundle</div>
+        <div class="setdesc">Scrubbed WebRTC stats &amp; host flight recorder JSON (zero screen or keystroke data).</div></div>
+      <button id="dldiag" class="ghost sm">Download Diagnostics</button>
     </div>
     <div class="dlgrow"><button id="setclose">Done</button></div>
   </div></div>
@@ -553,10 +568,12 @@
         if(raw && Q_PRESETS[raw.mode]) return {
           mode:raw.mode,
           maxBitrateBps:Number.isFinite(raw.maxBitrateBps)?raw.maxBitrateBps:Q_PRESETS[raw.mode].maxBitrateBps,
-          maxFps:Number.isFinite(raw.maxFps)?raw.maxFps:Q_PRESETS[raw.mode].maxFps
+          maxFps:Number.isFinite(raw.maxFps)?raw.maxFps:Q_PRESETS[raw.mode].maxFps,
+          chroma444:Boolean(raw.chroma444),
+          hdr10:Boolean(raw.hdr10)
         };
       }catch(_){}
-      return {...Q_PRESETS.responsive};
+      return {...Q_PRESETS.responsive, chroma444:false, hdr10:false};
     };
     let qual=loadQuality();
     const fmtBr=bps=>!bps?'Auto (host max)':(bps>=1_000_000?(bps/1_000_000).toFixed(bps%1_000_000?1:0)+' Mbps':Math.round(bps/1000)+' kbps');
@@ -570,7 +587,15 @@
       vid.dataset.qualityMode=qual.mode;
       vid.dataset.maxBitrateBps=String(qual.maxBitrateBps||0);
       vid.dataset.maxFps=String(qual.maxFps||0);
-      localStorage.setItem(QUAL_KEY, JSON.stringify({mode:qual.mode,maxBitrateBps:qual.maxBitrateBps,maxFps:qual.maxFps}));
+      vid.dataset.chroma444=qual.chroma444?'1':'0';
+      vid.dataset.hdr10=qual.hdr10?'1':'0';
+      localStorage.setItem(QUAL_KEY, JSON.stringify({
+        mode:qual.mode,
+        maxBitrateBps:qual.maxBitrateBps,
+        maxFps:qual.maxFps,
+        chroma444:!!qual.chroma444,
+        hdr10:!!qual.hdr10
+      }));
       if(notify) document.dispatchEvent(new CustomEvent('rmd-quality-change'));
     };
     applyQuality(false);
@@ -674,13 +699,17 @@
       $('qmodeval').textContent=p.label;
       $('qmodedesc').textContent=p.desc;
       $('qbrval').textContent=fmtBr(qual.maxBitrateBps);
+      $('setchroma444').checked=!!qual.chroma444;
+      $('sethdr10').checked=!!qual.hdr10;
     };
     qModeBtns.forEach(b=>b.onclick=()=>{
       const p=Q_PRESETS[b.dataset.q]; if(!p) return;
-      qual={mode:p.mode,maxBitrateBps:p.maxBitrateBps,maxFps:p.maxFps};
+      qual={mode:p.mode,maxBitrateBps:p.maxBitrateBps,maxFps:p.maxFps,chroma444:!!qual.chroma444,hdr10:!!qual.hdr10};
       applyQuality(true); paintQuality();
       if(matchActive) syncMatchDataset(true);
     });
+    $('setchroma444').onchange=e=>{ qual.chroma444=!!e.target.checked; applyQuality(true); };
+    $('sethdr10').onchange=e=>{ qual.hdr10=!!e.target.checked; applyQuality(true); };
     qBr.oninput=()=>{
       qual.maxBitrateBps=BR_STEPS[Number(qBr.value)]??0;
       $('qbrval').textContent=fmtBr(qual.maxBitrateBps);
@@ -750,6 +779,127 @@
     $('setexitconfirm').onchange=e=>localStorage.setItem(EXIT_KEY, e.target.checked?'1':'0');
     $('setclose').onclick=()=>closeDlg('setdlg');
     $('setdlg').onclick=e=>{ if(e.target===$('setdlg')) closeDlg('setdlg'); };
+
+    // ---- 1-click Download Diagnostics Bundle (viewer getStats + host FlightRecorder) ----
+    let diagReqSeq=0;
+    const fetchHostDiagnostics=(timeoutMs)=>new Promise(resolve=>{
+      const reqId=++diagReqSeq;
+      let done=false;
+      const finish=(res)=>{
+        if(done) return;
+        done=true;
+        clearTimeout(timer);
+        document.removeEventListener('rmd-diagnostics-ready', onReady);
+        resolve(res);
+      };
+      const onReady=()=>{
+        const payload=window.__rmdHostDiagnostics;
+        if(!payload || payload.requestId!==reqId) return;
+        if(typeof payload.json==='string' && payload.json.length){
+          try{ finish({status:'included', data:JSON.parse(payload.json)}); }
+          catch(_){ finish({status:'included_raw', data:payload.json}); }
+        }else{
+          finish({status:'unavailable', data:null});
+        }
+      };
+      const timer=setTimeout(()=>finish({status:'timeout_older_host_or_offline', data:null}), timeoutMs);
+      document.addEventListener('rmd-diagnostics-ready', onReady);
+      vid.dataset.diagRequestId=String(reqId);
+      document.dispatchEvent(new CustomEvent('rmd-request-diagnostics'));
+    });
+    const collectViewerDiagnostics=async()=>{
+      const pc=window.__rmdPc;
+      const statsMap={};
+      const summary={
+        codec:null,
+        resolution:vid.videoWidth&&vid.videoHeight?`${vid.videoWidth}x${vid.videoHeight}`:null,
+        fps:null,
+        rtt_ms:null,
+        jitter_buffer_delay_ms:null,
+        frames_decoded:null,
+        frames_dropped:null,
+        packets_lost:null,
+        connection_state:pc?pc.connectionState:'none',
+        ice_connection_state:pc?pc.iceConnectionState:'none',
+        ice_gathering_state:pc?pc.iceGatheringState:'none',
+        quality:{
+          mode:qual.mode,
+          max_bitrate_bps:qual.maxBitrateBps||0,
+          max_fps:qual.maxFps||0,
+          chroma_444:!!qual.chroma444,
+          hdr10:!!qual.hdr10
+        },
+        match_display:!!matchActive,
+        status:status.textContent||'',
+        user_agent:navigator.userAgent||''
+      };
+      if(pc && typeof pc.getStats==='function'){
+        try{
+          const rep=await pc.getStats();
+          const codecs={};
+          let codecId=null;
+          rep.forEach((val,key)=>{
+            statsMap[key]=val;
+            if(val.type==='codec'&&val.id&&val.mimeType) codecs[val.id]=val.mimeType;
+            if(val.type==='inbound-rtp'&&val.kind==='video'){
+              if(val.codecId) codecId=val.codecId;
+              if(typeof val.framesPerSecond==='number') summary.fps=Math.round(val.framesPerSecond);
+              if(typeof val.framesDecoded==='number') summary.frames_decoded=val.framesDecoded;
+              if(typeof val.framesDropped==='number') summary.frames_dropped=val.framesDropped;
+              if(typeof val.packetsLost==='number') summary.packets_lost=val.packetsLost;
+              if(typeof val.jitterBufferDelay==='number' && val.jitterBufferEmittedCount>0){
+                summary.jitter_buffer_delay_ms=Math.round((val.jitterBufferDelay/val.jitterBufferEmittedCount)*1000);
+              }
+            }
+            if(val.type==='candidate-pair'&&(val.nominated||val.state==='succeeded')&&typeof val.currentRoundTripTime==='number'){
+              summary.rtt_ms=Math.round(val.currentRoundTripTime*1000);
+            }
+          });
+          if(codecId&&codecs[codecId]) summary.codec=codecs[codecId];
+        }catch(err){
+          summary.stats_error=String(err&&err.message||err);
+        }
+      }
+      return {summary, rtc_stats:statsMap};
+    };
+    $('dldiag').onclick=async()=>{
+      const btn=$('dldiag');
+      if(btn.disabled) return;
+      btn.disabled=true;
+      btn.textContent='Collecting…';
+      try{
+        const waitMs=(window.__rmdPc && window.__rmdPc.connectionState==='connected')?2500:250;
+        const [viewer, hostRes]=await Promise.all([
+          collectViewerDiagnostics(),
+          fetchHostDiagnostics(waitMs)
+        ]);
+        const bundle={
+          schema:'rtci-access-diagnostics-bundle-v1',
+          captured_at:new Date().toISOString(),
+          scrubbed:true,
+          host_id_prefix:(q.get('host')||'').slice(0,12),
+          viewer,
+          host_diagnostics_status:hostRes.status,
+          host_diagnostics:hostRes.data
+        };
+        const blob=new Blob([JSON.stringify(bundle,null,2)],{type:'application/json'});
+        const url=URL.createObjectURL(blob);
+        const ts=new Date().toISOString().replace(/[:.]/g,'-');
+        const hp=(q.get('host')||'session').replace(/[^a-zA-Z0-9_-]/g,'').slice(0,12)||'session';
+        const a=document.createElement('a');
+        a.href=url;
+        a.download=`diagnostics-${hp}-${ts}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(()=>URL.revokeObjectURL(url), 5000);
+        btn.textContent='Saved';
+        setTimeout(()=>{ btn.textContent='Download Diagnostics'; btn.disabled=false; }, 1500);
+      }catch(_){
+        btn.textContent='Download Diagnostics';
+        btn.disabled=false;
+      }
+    };
     // Keep the keyboard matched as the video's rendered size changes (stream
     // resolution, viewport/orientation, address-bar show/hide).
     if(window.ResizeObserver) new ResizeObserver(syncKbToVideo).observe(vid);
