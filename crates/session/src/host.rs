@@ -219,7 +219,17 @@ pub(crate) struct StreamQuality {
     pub(crate) max_fps: Option<u32>,
     /// Quality vs latency bias (`Balanced`, `Responsive`, `Crisp`).
     pub(crate) mode: proto::QualityMode,
+    /// Chroma subsampling preference (`4:2:0` default vs `4:4:4` sharp text).
+    pub(crate) chroma: proto::ChromaMode,
+    /// Prefer 10-bit HDR10 (`P010` / HEVC `Main10`) when supported by encoder.
+    pub(crate) hdr10: bool,
 }
+
+/// Maximum payload bytes per `DiagnosticsChunk` control message (matches
+/// `ViewportTile` to stay comfortably below SCTP message limits).
+const DIAGNOSTICS_CHUNK_BYTES: usize = 16 * 1024;
+/// Maximum total diagnostics JSON size sent over the control channel (2 MiB).
+const MAX_DIAGNOSTICS_JSON_BYTES: usize = 2 * 1024 * 1024;
 
 /// Run the host session with the given signaling backend. Blocks until stopped.
 pub fn run_host(cfg: HostConfig, signal: Box<dyn Signaling>) -> anyhow::Result<()> {
@@ -717,6 +727,7 @@ where
                     last_kf_req_at = None;
                     video.set_resolution_cap(None);
                     transport.set_max_bitrate_bps(None);
+                    transport.set_hdr_color_space(false);
                     binding = Some(crate::identity::session_binding(
                         &remote_fingerprint,
                         &local_fingerprint,
@@ -741,6 +752,7 @@ where
                     last_kf_req_at = None;
                     video.set_resolution_cap(None);
                     transport.set_max_bitrate_bps(None);
+                    transport.set_hdr_color_space(false);
                     binding = None;
                     peer_fingerprint = None;
                     unauthorized_since = None;
@@ -766,12 +778,15 @@ where
                     let set_max_bitrate = |cap: Option<u32>| {
                         transport.set_max_bitrate_bps(cap);
                     };
+                    let export_diagnostics =
+                        || transport.export_diagnostics(Duration::from_millis(1500));
                     let active_codec =
                         to_proto_codec(from_transport_codec(transport.negotiated_video_codec()));
                     let outcome = handle_control(
                         &bytes,
                         &send,
                         &set_max_bitrate,
+                        &export_diagnostics,
                         &mut injector,
                         &clipboard,
                         &mut files,
@@ -1645,6 +1660,8 @@ fn spawn_encode_thread(
                 encoder.set_target_fps(quality.max_fps.unwrap_or(enc_cfg.fps));
                 encoder.set_h264_high_profile(sender.negotiated_h264_high_profile());
                 encoder.set_quality_mode(quality.mode);
+                encoder.set_chroma_and_hdr(quality.chroma, quality.hdr10);
+                sender.set_hdr_color_space(encoder.is_hdr10_active());
 
                 // In Responsive mode, pause lossless zoomed PNG bursts so SCTP
                 // mouse input never competes with multi-packet PNG tiles.
@@ -1771,6 +1788,8 @@ fn spawn_encode_thread(
                             pacer_skips = stats_pacer_skips,
                             dropped = stats_dropped,
                             mode = ?quality.mode,
+                            chroma_444 = encoder.is_444_active(),
+                            hdr10 = encoder.is_hdr10_active(),
                             "encode: stream stats (5s)"
                         );
                     }
@@ -1967,6 +1986,7 @@ fn handle_control(
     bytes: &[u8],
     send: &dyn Fn(proto::Envelope),
     set_max_bitrate: &dyn Fn(Option<u32>),
+    export_diagnostics: &dyn Fn() -> Option<String>,
     injector: &mut Option<Box<dyn input::Injector>>,
     clipboard: &ClipboardSync,
     files: &mut FileTransfers,
@@ -2191,10 +2211,14 @@ fn handle_control(
                 Some(q.max_fps.clamp(5, host_fps.max(120)))
             };
             let mode = proto::QualityMode::try_from(q.mode).unwrap_or(proto::QualityMode::Balanced);
+            let chroma = proto::ChromaMode::try_from(q.chroma).unwrap_or(proto::ChromaMode::Yuv420);
+            let hdr10 = q.hdr10;
             let next = StreamQuality {
                 max_bitrate_bps,
                 max_fps,
                 mode,
+                chroma,
+                hdr10,
             };
             *stream_quality.lock().unwrap() = next;
             video.set_resolution_cap(resolution_cap_for_mode(mode));
@@ -2203,8 +2227,36 @@ fn handle_control(
                 max_bitrate_bps = ?max_bitrate_bps,
                 max_fps = ?max_fps,
                 mode = ?mode,
+                chroma = ?chroma,
+                hdr10,
                 "viewer updated stream bandwidth/quality balance"
             );
+        }
+        Payload::RequestDiagnostics(req) => {
+            if let Some(json) = export_diagnostics() {
+                let raw = json.into_bytes();
+                if raw.is_empty() || raw.len() > MAX_DIAGNOSTICS_JSON_BYTES {
+                    send(proto::diagnostics_chunk(req.request_id, 0, 0, Vec::new()));
+                } else {
+                    let total_chunks = raw.len().div_ceil(DIAGNOSTICS_CHUNK_BYTES) as u32;
+                    for (idx, part) in raw.chunks(DIAGNOSTICS_CHUNK_BYTES).enumerate() {
+                        send(proto::diagnostics_chunk(
+                            req.request_id,
+                            idx as u32,
+                            total_chunks,
+                            part.to_vec(),
+                        ));
+                    }
+                    tracing::info!(
+                        request_id = req.request_id,
+                        bytes = raw.len(),
+                        chunks = total_chunks,
+                        "sent scrubbed host diagnostics bundle"
+                    );
+                }
+            } else {
+                send(proto::diagnostics_chunk(req.request_id, 0, 0, Vec::new()));
+            }
         }
         Payload::MatchDisplay(req) => {
             let spec = req
@@ -2315,6 +2367,7 @@ mod tests {
             Payload::SetQuality(pb::SetQuality::default()),
             Payload::MatchDisplay(pb::MatchDisplay::default()),
             Payload::Gamepad(pb::GamepadState::default()),
+            Payload::RequestDiagnostics(pb::RequestDiagnostics::default()),
         ];
         for p in &gated {
             assert!(
@@ -2377,6 +2430,7 @@ mod tests {
             Payload::ViewportHint(pb::ViewportHint::default()),
             Payload::SetQuality(pb::SetQuality::default()),
             Payload::MatchDisplay(pb::MatchDisplay::default()),
+            Payload::RequestDiagnostics(pb::RequestDiagnostics::default()),
         ];
         for p in &passthrough {
             assert!(
@@ -2618,6 +2672,7 @@ mod tests {
         view_only: bool,
         injector: Option<Box<dyn rmd_input::Injector>>,
         password: Option<&'static str>,
+        diagnostics_json: Option<String>,
     }
 
     impl Harness {
@@ -2652,6 +2707,9 @@ mod tests {
                 view_only: false,
                 injector: None,
                 password: None,
+                diagnostics_json: Some(
+                    r#"{"schema":"rtci-access-host-diagnostics-v1","scrubbed":true}"#.into(),
+                ),
             }
         }
 
@@ -2660,10 +2718,13 @@ mod tests {
             let send = move |e: proto::Envelope| sent.lock().unwrap().push(e);
             let br_updates = self.max_bitrate_updates.clone();
             let set_max_bitrate = move |cap: Option<u32>| br_updates.lock().unwrap().push(cap);
+            let diag = self.diagnostics_json.clone();
+            let export_diagnostics = move || diag.clone();
             super::handle_control(
                 &proto::encode(env),
                 &send,
                 &set_max_bitrate,
+                &export_diagnostics,
                 &mut self.injector,
                 &self.clipboard,
                 &mut self.files,
@@ -3033,10 +3094,12 @@ mod tests {
         h.feed(&proto::view_only(true));
 
         // Authorized + view_only: SetQuality applies and clamps to host bounds.
-        h.feed(&proto::set_quality(
+        h.feed(&proto::set_quality_with_color(
             1_500_000,
             20,
             proto::QualityMode::Responsive,
+            proto::ChromaMode::Yuv444,
+            true,
         ));
         assert_eq!(
             *h.stream_quality.lock().unwrap(),
@@ -3044,6 +3107,8 @@ mod tests {
                 max_bitrate_bps: Some(1_500_000),
                 max_fps: Some(20),
                 mode: proto::QualityMode::Responsive,
+                chroma: proto::ChromaMode::Yuv444,
+                hdr10: true,
             }
         );
         assert_eq!(
@@ -3059,12 +3124,80 @@ mod tests {
                 max_bitrate_bps: None,
                 max_fps: None,
                 mode: proto::QualityMode::Crisp,
+                chroma: proto::ChromaMode::Yuv420,
+                hdr10: false,
             }
         );
         assert_eq!(
             *h.max_bitrate_updates.lock().unwrap(),
             vec![Some(1_500_000), None]
         );
+    }
+
+    #[test]
+    fn request_diagnostics_requires_auth_and_chunks_large_payloads() {
+        let viewer = DeviceIdentity::generate().unwrap();
+        let mut allowed = HashSet::new();
+        allowed.insert(viewer.device_id());
+        let mut h = Harness::new(allowed, true);
+        let binding = h.binding;
+
+        // Pre-auth: RequestDiagnostics must be dropped.
+        h.feed(&proto::request_diagnostics(7));
+        assert!(h.sent_payloads().is_empty());
+
+        // Authorize + enable view_only (diagnostics remain available in view-only).
+        assert_eq!(
+            h.feed(&viewer_hello_env(&viewer, &binding)),
+            super::ControlOutcome::Accepted
+        );
+        h.feed(&proto::view_only(true));
+        h.sent.lock().unwrap().clear();
+
+        // Large payload (> 16 KiB) must be split across multiple DiagnosticsChunk envelopes.
+        let big = format!(r#"{{"pad":"{}"}}"#, "x".repeat(40_000));
+        h.diagnostics_json = Some(big.clone());
+        h.feed(&proto::request_diagnostics(99));
+
+        let chunks: Vec<proto::DiagnosticsChunk> = h
+            .sent_payloads()
+            .into_iter()
+            .filter_map(|p| match p {
+                Payload::DiagnosticsChunk(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            chunks.len(),
+            3,
+            "40 KB JSON should split into 3 <=16 KiB chunks"
+        );
+        let mut reassembled = Vec::new();
+        for (i, c) in chunks.iter().enumerate() {
+            assert_eq!(c.request_id, 99);
+            assert_eq!(c.chunk_index, i as u32);
+            assert_eq!(c.total_chunks, 3);
+            assert!(c.data.len() <= super::DIAGNOSTICS_CHUNK_BYTES);
+            reassembled.extend_from_slice(&c.data);
+        }
+        assert_eq!(String::from_utf8(reassembled).unwrap(), big);
+
+        // Unavailable export returns a single empty total_chunks=0 marker.
+        h.sent.lock().unwrap().clear();
+        h.diagnostics_json = None;
+        h.feed(&proto::request_diagnostics(100));
+        let empty: Vec<proto::DiagnosticsChunk> = h
+            .sent_payloads()
+            .into_iter()
+            .filter_map(|p| match p {
+                Payload::DiagnosticsChunk(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].request_id, 100);
+        assert_eq!(empty[0].total_chunks, 0);
+        assert!(empty[0].data.is_empty());
     }
 
     #[test]

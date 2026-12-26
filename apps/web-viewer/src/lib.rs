@@ -202,6 +202,106 @@ struct Session {
     refused: Rc<Cell<bool>>,
     /// Reassembly + DOM state for the crisp zoomed-viewport PNG overlay (`#tile`).
     tile_overlay: RefCell<TileOverlay>,
+    /// Reassembly state for chunked host diagnostics JSON (`DiagnosticsChunk`).
+    diagnostics: RefCell<DiagnosticsAssembler>,
+}
+
+/// Maximum number of chunks accepted for a host diagnostics bundle.
+const MAX_DIAG_CHUNKS: u32 = 256;
+/// Maximum reassembled diagnostics JSON size accepted on the viewer (2 MiB).
+const MAX_DIAG_BYTES: usize = 2 * 1024 * 1024;
+
+/// Reassembles chunked [`rmd_protocol::DiagnosticsChunk`] payloads from the host
+/// and hands the completed UTF-8 JSON to `index.html` via `window.__rmdHostDiagnostics`
+/// plus the `rmd-diagnostics-ready` DOM event.
+#[derive(Default)]
+struct DiagnosticsAssembler {
+    active_request_id: Option<u32>,
+    expected_chunks: u32,
+    received_chunks: u32,
+    chunks: Vec<Option<Vec<u8>>>,
+    total_bytes: usize,
+}
+
+impl DiagnosticsAssembler {
+    fn clear(&mut self) {
+        self.active_request_id = None;
+        self.expected_chunks = 0;
+        self.received_chunks = 0;
+        self.chunks.clear();
+        self.total_bytes = 0;
+    }
+
+    fn handle_chunk(&mut self, c: rmd_protocol::DiagnosticsChunk) {
+        if c.total_chunks == 0 {
+            self.clear();
+            emit_host_diagnostics_ready(c.request_id, None);
+            return;
+        }
+        if c.total_chunks > MAX_DIAG_CHUNKS || c.chunk_index >= c.total_chunks {
+            return;
+        }
+        if self.active_request_id != Some(c.request_id) {
+            self.active_request_id = Some(c.request_id);
+            self.expected_chunks = c.total_chunks;
+            self.received_chunks = 0;
+            self.chunks = vec![None; c.total_chunks as usize];
+            self.total_bytes = 0;
+        } else if c.total_chunks != self.expected_chunks {
+            return;
+        }
+
+        let idx = c.chunk_index as usize;
+        if self.chunks[idx].is_some() {
+            return;
+        }
+        let Some(new_total) = self.total_bytes.checked_add(c.data.len()) else {
+            self.clear();
+            return;
+        };
+        if new_total > MAX_DIAG_BYTES {
+            self.clear();
+            return;
+        }
+        self.total_bytes = new_total;
+        self.chunks[idx] = Some(c.data);
+        self.received_chunks += 1;
+
+        if self.received_chunks == self.expected_chunks {
+            let mut buf = Vec::with_capacity(self.total_bytes);
+            for slot in &mut self.chunks {
+                if let Some(chunk) = slot.take() {
+                    buf.extend_from_slice(&chunk);
+                }
+            }
+            let req_id = c.request_id;
+            self.clear();
+            let text = String::from_utf8(buf).ok();
+            emit_host_diagnostics_ready(req_id, text.as_deref());
+        }
+    }
+}
+
+/// Publish a completed (or unavailable) host diagnostics payload to `index.html`.
+fn emit_host_diagnostics_ready(request_id: u32, json: Option<&str>) {
+    let Some(win) = web_sys::window() else { return };
+    let obj = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(
+        &obj,
+        &JsValue::from_str("requestId"),
+        &JsValue::from_f64(f64::from(request_id)),
+    );
+    let val = match json {
+        Some(s) => JsValue::from_str(s),
+        None => JsValue::NULL,
+    };
+    let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("json"), &val);
+    let _ = js_sys::Reflect::set(&win, &JsValue::from_str("__rmdHostDiagnostics"), &obj);
+    if let Some(doc) = win.document()
+        && let Ok(ev) = web_sys::Event::new("rmd-diagnostics-ready")
+    {
+        let _ = doc.dispatch_event(&ev);
+    }
 }
 
 /// Maximum number of chunks accepted for a single crisp viewport tile.
@@ -373,6 +473,7 @@ impl Session {
         hide_touch_cursor();
         // Clear any crisp zoomed-viewport overlay + release its Blob ObjectURL.
         self.tile_overlay.borrow_mut().clear();
+        self.diagnostics.borrow_mut().clear();
     }
 
     /// The host failed identity verification: end the session for good (no
@@ -609,6 +710,7 @@ async fn connect(app: Rc<App>) {
         input_attached: Cell::new(false),
         refused: app.refused.clone(),
         tile_overlay: RefCell::new(TileOverlay::default()),
+        diagnostics: RefCell::new(DiagnosticsAssembler::default()),
     });
 
     wire_pc_callbacks(&session, &app);
@@ -1048,6 +1150,9 @@ fn wire_data_channel(session: &Rc<Session>, dc: &RtcDataChannel) {
                         Some(rmd_protocol::pb::envelope::Payload::ViewportTile(tile)) => {
                             s.tile_overlay.borrow_mut().handle_tile(tile);
                         }
+                        Some(rmd_protocol::pb::envelope::Payload::DiagnosticsChunk(chunk)) => {
+                            s.diagnostics.borrow_mut().handle_chunk(chunk);
+                        }
                         Some(rmd_protocol::pb::envelope::Payload::HelloAck(ack)) => {
                             web_sys::console::log_1(
                                 &format!(
@@ -1187,8 +1292,39 @@ fn send_quality_from_dom(dc: &RtcDataChannel) {
         Some("crisp") => rmd_protocol::QualityMode::Crisp,
         _ => rmd_protocol::QualityMode::Balanced,
     };
-    let env = rmd_protocol::set_quality(max_bitrate_bps, max_fps, mode);
+    let chroma = if ds.get("chroma444").as_deref() == Some("1") {
+        rmd_protocol::ChromaMode::Yuv444
+    } else {
+        rmd_protocol::ChromaMode::Yuv420
+    };
+    let hdr10 = ds.get("hdr10").as_deref() == Some("1");
+    let env = rmd_protocol::set_quality_with_color(max_bitrate_bps, max_fps, mode, chroma, hdr10);
     let _ = dc.send_with_u8_array(&rmd_protocol::encode(&env));
+}
+
+/// Request a scrubbed host-side `FlightRecorder` + `chrome://webrtc-internals`
+/// diagnostics snapshot over the open control DataChannel.
+fn send_diagnostics_request_from_dom(dc: &RtcDataChannel) {
+    let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("screen"))
+        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+    else {
+        return;
+    };
+    let request_id = el
+        .dataset()
+        .get("diagRequestId")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(1);
+    if dc.ready_state() != web_sys::RtcDataChannelState::Open {
+        emit_host_diagnostics_ready(request_id, None);
+        return;
+    }
+    let env = rmd_protocol::request_diagnostics(request_id);
+    if dc.send_with_u8_array(&rmd_protocol::encode(&env)).is_err() {
+        emit_host_diagnostics_ready(request_id, None);
+    }
 }
 
 /// Read the user's Match Screen toggle state & viewport geometry off `#screen`'s
@@ -1248,8 +1384,13 @@ fn send_gamepad_from_dom(dc: &RtcDataChannel) {
     let Ok(pad) = serde_json::from_str::<PadJson>(&raw) else {
         return;
     };
-    let env =
-        rmd_protocol::gamepad_state(pad.index, pad.connected, pad.buttons, pad.axes, pad.triggers);
+    let env = rmd_protocol::gamepad_state(
+        pad.index,
+        pad.connected,
+        pad.buttons,
+        pad.axes,
+        pad.triggers,
+    );
     let _ = dc.send_with_u8_array(&rmd_protocol::encode(&env));
 }
 
@@ -1976,6 +2117,17 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
                 cb_gp.as_ref().unchecked_ref(),
             );
             cb_gp.forget();
+
+            // Request a scrubbed host FlightRecorder diagnostics snapshot on demand.
+            let dc_diag = dc.clone();
+            let cb_diag = Closure::<dyn FnMut(web_sys::Event)>::new(move |_e: web_sys::Event| {
+                send_diagnostics_request_from_dom(&dc_diag);
+            });
+            let _ = d.add_event_listener_with_callback(
+                "rmd-request-diagnostics",
+                cb_diag.as_ref().unchecked_ref(),
+            );
+            cb_diag.forget();
         }
         if let Some(win) = web_sys::window() {
             let send_vh = send_viewport_hint_now.clone();

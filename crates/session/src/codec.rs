@@ -11,18 +11,22 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use openh264::OpenH264API;
-use rtci_video::codec::hw::{HwCodec, open_hardware_encoder};
+use rtci_video::codec::hw::{
+    HevcProfile, HwCodec, HwEncoderConfig, open_hardware_encoder, open_hardware_encoder_with_config,
+};
 #[cfg(target_os = "windows")]
 use rtci_video::codec::mediafoundation::{MediaFoundationCodec, MediaFoundationDecoder};
 use rtci_video::codec::openh264::{H264Decoder, H264Encoder};
 #[cfg(target_os = "macos")]
 use rtci_video::codec::videotoolbox::{
     VideoToolboxCodec, VideoToolboxDecoder, VideoToolboxEncoder, VideoToolboxEncoderConfig,
-    VideoToolboxH264Profile, VideoToolboxInputFormat,
+    VideoToolboxH264Profile, VideoToolboxHevcProfile, VideoToolboxInputFormat,
 };
 use rtci_video::decoder::VideoDecoder as _;
 use rtci_video::encoder::VideoEncoder as _;
-use rtci_video::picture::I420;
+use rtci_video::picture::{
+    I420, MasteringDisplayMetadata, VideoColorSpace, bgra_to_i444, i420_to_p010,
+};
 use yuv::{
     BufferStoreMut, YuvConversionMode, YuvPlanarImage, YuvPlanarImageMut, YuvRange,
     YuvStandardMatrix, bgra_to_yuv420, yuv420_to_rgba,
@@ -91,8 +95,37 @@ pub fn has_hardware_hevc() -> bool {
             high_profile: true,
         },
         rmd_protocol::QualityMode::Balanced,
+        rmd_protocol::ChromaMode::Yuv420,
+        false,
     )
     .is_ok()
+}
+
+/// Map viewer chroma subsampling + 10-bit HDR preference onto `rtci-video`'s
+/// `HevcProfile` (each profile carries a built-in fallback chain down to `Main`).
+pub fn requested_hevc_profile(chroma: rmd_protocol::ChromaMode, hdr10: bool) -> HevcProfile {
+    match (chroma, hdr10) {
+        (rmd_protocol::ChromaMode::Yuv444, true) => HevcProfile::Main44410,
+        (rmd_protocol::ChromaMode::Yuv444, false) => HevcProfile::Main444,
+        (rmd_protocol::ChromaMode::Yuv420, true) => HevcProfile::Main10,
+        (rmd_protocol::ChromaMode::Yuv420, false) => HevcProfile::Main,
+    }
+}
+
+/// Desired [`VideoColorSpace`] metadata for the requested chroma/HDR mode.
+pub fn requested_color_space(
+    chroma: rmd_protocol::ChromaMode,
+    hdr10: bool,
+) -> Option<VideoColorSpace> {
+    if hdr10 {
+        Some(VideoColorSpace::bt2020_hdr10(Some(
+            MasteringDisplayMetadata::hdr10_1000_nits(),
+        )))
+    } else if chroma == rmd_protocol::ChromaMode::Yuv444 {
+        Some(VideoColorSpace::bt709_full())
+    } else {
+        None
+    }
 }
 
 /// Encoder settings.
@@ -176,6 +209,21 @@ pub trait Encoder {
 
     /// Update quality/latency bias (`Balanced`, `Responsive`, `Crisp`) live.
     fn set_quality_mode(&mut self, _mode: rmd_protocol::QualityMode) {}
+
+    /// Update requested chroma subsampling (`4:2:0` vs `4:4:4` crisp text) and
+    /// 10-bit HDR10 (`P010` / HEVC `Main10`) preference live. Backends that do
+    /// not support 4:4:4 or 10-bit fall back cleanly to 8-bit 4:2:0 without error.
+    fn set_chroma_and_hdr(&mut self, _chroma: rmd_protocol::ChromaMode, _hdr10: bool) {}
+
+    /// Whether the active encoder backend is currently encoding native 4:4:4 chroma.
+    fn is_444_active(&self) -> bool {
+        false
+    }
+
+    /// Whether the active encoder backend is currently encoding true 10-bit HDR10 (`P010`).
+    fn is_hdr10_active(&self) -> bool {
+        false
+    }
 
     /// Update the encoder's expected frame rate (fps) live so hardware rate
     /// control budgets bits-per-frame accurately when the viewer caps FPS.
@@ -277,10 +325,14 @@ struct H264ScreenEncoder {
     backend: H264EncBackend,
     cfg: EncoderConfig,
     quality_mode: rmd_protocol::QualityMode,
+    chroma_mode: rmd_protocol::ChromaMode,
+    hdr10: bool,
     pending_bitrate_bps: u32,
     pending_fps: u32,
     pending_high_profile: bool,
     pending_quality_mode: rmd_protocol::QualityMode,
+    pending_chroma_mode: rmd_protocol::ChromaMode,
+    pending_hdr10: bool,
     last_rebuild: Instant,
     y_buf: Vec<u8>,
     u_buf: Vec<u8>,
@@ -411,10 +463,14 @@ impl H264ScreenEncoder {
         Ok(Self {
             backend: Self::build(&cfg, quality_mode)?,
             quality_mode,
+            chroma_mode: rmd_protocol::ChromaMode::Yuv420,
+            hdr10: false,
             pending_bitrate_bps: cfg.bitrate_bps,
             pending_fps: cfg.fps,
             pending_high_profile: cfg.high_profile,
             pending_quality_mode: quality_mode,
+            pending_chroma_mode: rmd_protocol::ChromaMode::Yuv420,
+            pending_hdr10: false,
             cfg,
             last_rebuild: Instant::now(),
             y_buf: Vec::new(),
@@ -512,6 +568,20 @@ impl Encoder for H264ScreenEncoder {
                 self.quality_mode = self.pending_quality_mode;
             }
         }
+        if self.pending_chroma_mode != self.chroma_mode || self.pending_hdr10 != self.hdr10 {
+            self.chroma_mode = self.pending_chroma_mode;
+            self.hdr10 = self.pending_hdr10;
+            if self.chroma_mode == rmd_protocol::ChromaMode::Yuv444 || self.hdr10 {
+                tracing::info!(
+                    backend = self.backend.name(),
+                    requested_444 = self.chroma_mode == rmd_protocol::ChromaMode::Yuv444,
+                    requested_hdr10 = self.hdr10,
+                    active_444 = self.is_444_active(),
+                    active_hdr10 = self.is_hdr10_active(),
+                    "H.264 encoder color preference updated (falls back to 8-bit 4:2:0 when unsupported)"
+                );
+            }
+        }
         self.maybe_reconfigure()?;
 
         #[cfg(target_os = "macos")]
@@ -562,17 +632,40 @@ impl Encoder for H264ScreenEncoder {
         let encoded = match &mut self.backend {
             #[cfg(target_os = "macos")]
             H264EncBackend::VideoToolboxBgra(enc) => enc.encode(&pic, force_keyframe),
-            H264EncBackend::Hardware(enc) => match enc.encode(&pic, force_keyframe) {
-                Ok(v) => Ok(v),
-                Err(e) => {
-                    tracing::warn!("hardware H.264 encode error ({e}); falling back to OpenH264");
-                    self.backend = Self::build_software(&self.cfg)?;
-                    match &mut self.backend {
-                        H264EncBackend::Software(sw) => sw.encode(&pic, force_keyframe),
-                        _ => unreachable!(),
+            H264EncBackend::Hardware(enc) => {
+                let res = if self.hdr10 && enc.supports_p010() {
+                    let p010 = i420_to_p010(&pic).with_color_space(VideoColorSpace::bt2020_hdr10(
+                        Some(MasteringDisplayMetadata::hdr10_1000_nits()),
+                    ));
+                    enc.encode_p010(&p010.view(), force_keyframe)
+                } else if self.chroma_mode == rmd_protocol::ChromaMode::Yuv444
+                    && enc.supports_i444()
+                {
+                    let i444 = bgra_to_i444(
+                        bgra,
+                        width,
+                        height,
+                        stride as usize,
+                        VideoColorSpace::bt709_full(),
+                    );
+                    enc.encode_i444(&i444.view(), force_keyframe)
+                } else {
+                    enc.encode(&pic, force_keyframe)
+                };
+                match res {
+                    Ok(v) => Ok(v),
+                    Err(e) => {
+                        tracing::warn!(
+                            "hardware H.264 encode error ({e}); falling back to OpenH264"
+                        );
+                        self.backend = Self::build_software(&self.cfg)?;
+                        match &mut self.backend {
+                            H264EncBackend::Software(sw) => sw.encode(&pic, force_keyframe),
+                            _ => unreachable!(),
+                        }
                     }
                 }
-            },
+            }
             H264EncBackend::Software(enc) => enc.encode(&pic, force_keyframe),
         }
         .map_err(|e| anyhow::anyhow!("h264 encode: {e}"))?;
@@ -599,6 +692,31 @@ impl Encoder for H264ScreenEncoder {
         self.pending_quality_mode = mode;
     }
 
+    fn set_chroma_and_hdr(&mut self, chroma: rmd_protocol::ChromaMode, hdr10: bool) {
+        self.pending_chroma_mode = chroma;
+        self.pending_hdr10 = hdr10;
+    }
+
+    fn is_444_active(&self) -> bool {
+        self.chroma_mode == rmd_protocol::ChromaMode::Yuv444
+            && match &self.backend {
+                #[cfg(target_os = "macos")]
+                H264EncBackend::VideoToolboxBgra(e) => e.supports_i444(),
+                H264EncBackend::Hardware(e) => e.supports_i444(),
+                H264EncBackend::Software(e) => e.supports_i444(),
+            }
+    }
+
+    fn is_hdr10_active(&self) -> bool {
+        self.hdr10
+            && match &self.backend {
+                #[cfg(target_os = "macos")]
+                H264EncBackend::VideoToolboxBgra(e) => e.supports_p010(),
+                H264EncBackend::Hardware(e) => e.supports_p010(),
+                H264EncBackend::Software(e) => e.supports_p010(),
+            }
+    }
+
     fn set_target_fps(&mut self, fps: u32) {
         self.pending_fps = fps.max(1);
     }
@@ -607,6 +725,8 @@ impl Encoder for H264ScreenEncoder {
 enum HevcEncBackend {
     #[cfg(target_os = "macos")]
     VideoToolboxBgra(VideoToolboxEncoder),
+    #[cfg(target_os = "macos")]
+    VideoToolboxP010(VideoToolboxEncoder),
     Hardware(Box<dyn rtci_video::encoder::VideoEncoder>),
 }
 
@@ -614,9 +734,13 @@ struct HevcScreenEncoder {
     backend: HevcEncBackend,
     cfg: EncoderConfig,
     quality_mode: rmd_protocol::QualityMode,
+    chroma_mode: rmd_protocol::ChromaMode,
+    hdr10: bool,
     pending_bitrate_bps: u32,
     pending_fps: u32,
     pending_quality_mode: rmd_protocol::QualityMode,
+    pending_chroma_mode: rmd_protocol::ChromaMode,
+    pending_hdr10: bool,
     last_rebuild: Instant,
     y_buf: Vec<u8>,
     u_buf: Vec<u8>,
@@ -627,11 +751,73 @@ impl HevcScreenEncoder {
     fn build(
         cfg: &EncoderConfig,
         quality_mode: rmd_protocol::QualityMode,
+        chroma_mode: rmd_protocol::ChromaMode,
+        hdr10: bool,
     ) -> anyhow::Result<HevcEncBackend> {
+        let req_profile = requested_hevc_profile(chroma_mode, hdr10);
+        let color_space = requested_color_space(chroma_mode, hdr10);
         #[cfg(target_os = "macos")]
         {
             let max_qp = vt_max_frame_qp(quality_mode);
             let prioritize_speed = !matches!(quality_mode, rmd_protocol::QualityMode::Crisp);
+            let vt_profile = VideoToolboxHevcProfile::from(req_profile);
+
+            // 10-bit HDR10 path on macOS VideoToolbox: try native P010 input +
+            // Main10/Main44410 + BT.2020 PQ metadata first, falling back cleanly
+            // to direct BGRA 8-bit if unsupported on this hardware/OS.
+            if hdr10 {
+                let mut vt_p010 = VideoToolboxEncoderConfig::new(
+                    VideoToolboxCodec::Hevc,
+                    cfg.width,
+                    cfg.height,
+                    cfg.fps,
+                    cfg.bitrate_bps,
+                )
+                .with_input_format(VideoToolboxInputFormat::P010)
+                .with_hevc_profile(vt_profile)
+                .with_prioritize_encoding_speed_over_quality(prioritize_speed);
+                if let Some(qp) = max_qp {
+                    vt_p010 = vt_p010.with_max_frame_qp(qp);
+                }
+                if let Some(cs) = color_space {
+                    vt_p010 = vt_p010.with_color_space(cs);
+                }
+                match VideoToolboxEncoder::with_config(vt_p010) {
+                    Ok(enc) if enc.supports_p010() => {
+                        tracing::info!(
+                            backend = enc.implementation_name(),
+                            width = cfg.width,
+                            height = cfg.height,
+                            fps = cfg.fps,
+                            bitrate_bps = cfg.bitrate_bps,
+                            quality_mode = ?quality_mode,
+                            requested_profile = ?req_profile,
+                            active_profile = ?enc.active_hevc_profile(),
+                            "H.265 (HEVC) 10-bit HDR10 encoder initialized (P010 VideoToolbox path)"
+                        );
+                        return Ok(HevcEncBackend::VideoToolboxP010(enc));
+                    }
+                    Ok(_) => {
+                        tracing::info!(
+                            requested_profile = ?req_profile,
+                            "VideoToolbox fell back to 8-bit HEVC; using direct BGRA path"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "VideoToolbox HEVC P010 HDR10 init failed ({e}); falling back to 8-bit BGRA"
+                        );
+                    }
+                }
+            }
+
+            // Direct BGRA hardware path (supports HEVC Main444 4:4:4 when
+            // requested & available, degrading automatically to Main 4:2:0).
+            let bgra_profile = if hdr10 {
+                VideoToolboxHevcProfile::Main
+            } else {
+                vt_profile
+            };
             let mut vt_cfg = VideoToolboxEncoderConfig::new(
                 VideoToolboxCodec::Hevc,
                 cfg.width,
@@ -640,9 +826,13 @@ impl HevcScreenEncoder {
                 cfg.bitrate_bps,
             )
             .with_input_format(VideoToolboxInputFormat::Bgra)
+            .with_hevc_profile(bgra_profile)
             .with_prioritize_encoding_speed_over_quality(prioritize_speed);
             if let Some(qp) = max_qp {
                 vt_cfg = vt_cfg.with_max_frame_qp(qp);
+            }
+            if !hdr10 && let Some(cs) = color_space {
+                vt_cfg = vt_cfg.with_color_space(cs);
             }
             match VideoToolboxEncoder::with_config(vt_cfg) {
                 Ok(enc) => {
@@ -653,6 +843,8 @@ impl HevcScreenEncoder {
                         fps = cfg.fps,
                         bitrate_bps = cfg.bitrate_bps,
                         quality_mode = ?quality_mode,
+                        requested_profile = ?bgra_profile,
+                        active_profile = ?enc.active_hevc_profile(),
                         max_frame_qp = ?max_qp,
                         prioritize_speed,
                         "H.265 (HEVC) encoder initialized (direct BGRA hardware path)"
@@ -667,14 +859,40 @@ impl HevcScreenEncoder {
         #[cfg(not(target_os = "macos"))]
         let _ = quality_mode;
 
-        let (hw_kind, enc) = open_hardware_encoder(
+        let mut hw_cfg = HwEncoderConfig::new(
             HwCodec::Hevc,
             cfg.width,
             cfg.height,
             cfg.fps,
             cfg.bitrate_bps,
         )
-        .map_err(|e| anyhow::anyhow!("no hardware H.265 (HEVC) encoder available: {e}"))?;
+        .with_hevc_profile(req_profile);
+        if let Some(cs) = color_space {
+            hw_cfg = hw_cfg.with_color_space(cs);
+        }
+        let (hw_kind, enc) = match open_hardware_encoder_with_config(hw_cfg) {
+            Ok(ok) => ok,
+            Err(e) if req_profile != HevcProfile::Main => {
+                tracing::warn!(
+                    requested_profile = ?req_profile,
+                    error = %e,
+                    "HEVC 4:4:4/10-bit hardware init failed; falling back to 8-bit 4:2:0 Main"
+                );
+                open_hardware_encoder(
+                    HwCodec::Hevc,
+                    cfg.width,
+                    cfg.height,
+                    cfg.fps,
+                    cfg.bitrate_bps,
+                )
+                .map_err(|e2| anyhow::anyhow!("no hardware H.265 (HEVC) encoder available: {e2}"))?
+            }
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "no hardware H.265 (HEVC) encoder available: {e}"
+                ));
+            }
+        };
         tracing::info!(
             backend = enc.implementation_name(),
             hw = ?hw_kind,
@@ -682,6 +900,9 @@ impl HevcScreenEncoder {
             height = cfg.height,
             fps = cfg.fps,
             bitrate_bps = cfg.bitrate_bps,
+            requested_profile = ?req_profile,
+            supports_i444 = enc.supports_i444(),
+            supports_p010 = enc.supports_p010(),
             "H.265 (HEVC) hardware encoder initialized"
         );
         Ok(HevcEncBackend::Hardware(enc))
@@ -689,12 +910,18 @@ impl HevcScreenEncoder {
 
     fn new(cfg: EncoderConfig) -> anyhow::Result<Self> {
         let quality_mode = rmd_protocol::QualityMode::Balanced;
+        let chroma_mode = rmd_protocol::ChromaMode::Yuv420;
+        let hdr10 = false;
         Ok(Self {
-            backend: Self::build(&cfg, quality_mode)?,
+            backend: Self::build(&cfg, quality_mode, chroma_mode, hdr10)?,
             quality_mode,
+            chroma_mode,
+            hdr10,
             pending_bitrate_bps: cfg.bitrate_bps,
             pending_fps: cfg.fps,
             pending_quality_mode: quality_mode,
+            pending_chroma_mode: chroma_mode,
+            pending_hdr10: hdr10,
             cfg,
             last_rebuild: Instant::now(),
             y_buf: Vec::new(),
@@ -716,7 +943,9 @@ impl HevcScreenEncoder {
             self.cfg.bitrate_bps = self.pending_bitrate_bps;
             match &mut self.backend {
                 #[cfg(target_os = "macos")]
-                HevcEncBackend::VideoToolboxBgra(e) => e.set_bitrate(self.cfg.bitrate_bps),
+                HevcEncBackend::VideoToolboxBgra(e) | HevcEncBackend::VideoToolboxP010(e) => {
+                    e.set_bitrate(self.cfg.bitrate_bps);
+                }
                 HevcEncBackend::Hardware(e) => e.set_bitrate(self.cfg.bitrate_bps),
             }
             self.last_rebuild = Instant::now();
@@ -737,19 +966,26 @@ impl Encoder for HevcScreenEncoder {
         let dims_changed = width != self.cfg.width || height != self.cfg.height;
         let fps_changed = self.pending_fps != self.cfg.fps;
         let mode_changed = self.pending_quality_mode != self.quality_mode;
+        let color_changed =
+            self.pending_chroma_mode != self.chroma_mode || self.pending_hdr10 != self.hdr10;
         #[cfg(target_os = "macos")]
         let needs_vt_rebuild = (mode_changed || fps_changed)
-            && matches!(self.backend, HevcEncBackend::VideoToolboxBgra(_));
+            && matches!(
+                self.backend,
+                HevcEncBackend::VideoToolboxBgra(_) | HevcEncBackend::VideoToolboxP010(_)
+            );
         #[cfg(not(target_os = "macos"))]
         let needs_vt_rebuild = false;
 
-        if dims_changed || needs_vt_rebuild {
+        if dims_changed || needs_vt_rebuild || color_changed {
             self.cfg.width = width;
             self.cfg.height = height;
             self.cfg.fps = self.pending_fps;
             self.cfg.bitrate_bps = self.pending_bitrate_bps;
             self.quality_mode = self.pending_quality_mode;
-            self.backend = Self::build(&self.cfg, self.quality_mode)?;
+            self.chroma_mode = self.pending_chroma_mode;
+            self.hdr10 = self.pending_hdr10;
+            self.backend = Self::build(&self.cfg, self.quality_mode, self.chroma_mode, self.hdr10)?;
             self.last_rebuild = Instant::now();
             force_keyframe = true;
         } else {
@@ -775,6 +1011,32 @@ impl Encoder for HevcScreenEncoder {
             };
         }
 
+        // Native 4:4:4 I444 path when requested and supported by the active hardware encoder.
+        if !self.hdr10
+            && self.chroma_mode == rmd_protocol::ChromaMode::Yuv444
+            && let HevcEncBackend::Hardware(enc) = &mut self.backend
+            && enc.supports_i444()
+        {
+            let i444 = bgra_to_i444(
+                bgra,
+                width,
+                height,
+                stride as usize,
+                VideoColorSpace::bt709_full(),
+            );
+            let encoded = enc
+                .encode_i444(&i444.view(), force_keyframe)
+                .map_err(|e| anyhow::anyhow!("hevc hardware i444 encode: {e}"))?;
+            return match encoded {
+                Some(encoded) if !encoded.data.is_empty() => Ok(Some(EncodedFrame {
+                    data: Bytes::from(encoded.data),
+                    is_keyframe: encoded.keyframe,
+                    capture_ts_micros,
+                })),
+                _ => Ok(None),
+            };
+        }
+
         let (y_stride, uv_stride) = bgra_to_i420_buf(
             bgra,
             width,
@@ -796,7 +1058,23 @@ impl Encoder for HevcScreenEncoder {
         let encoded = match &mut self.backend {
             #[cfg(target_os = "macos")]
             HevcEncBackend::VideoToolboxBgra(enc) => enc.encode(&pic, force_keyframe),
-            HevcEncBackend::Hardware(enc) => enc.encode(&pic, force_keyframe),
+            #[cfg(target_os = "macos")]
+            HevcEncBackend::VideoToolboxP010(enc) => {
+                let p010 = i420_to_p010(&pic).with_color_space(VideoColorSpace::bt2020_hdr10(
+                    Some(MasteringDisplayMetadata::hdr10_1000_nits()),
+                ));
+                enc.encode_p010(&p010.view(), force_keyframe)
+            }
+            HevcEncBackend::Hardware(enc) => {
+                if self.hdr10 && enc.supports_p010() {
+                    let p010 = i420_to_p010(&pic).with_color_space(VideoColorSpace::bt2020_hdr10(
+                        Some(MasteringDisplayMetadata::hdr10_1000_nits()),
+                    ));
+                    enc.encode_p010(&p010.view(), force_keyframe)
+                } else {
+                    enc.encode(&pic, force_keyframe)
+                }
+            }
         }
         .map_err(|e| anyhow::anyhow!("hevc hardware encode: {e}"))?;
 
@@ -816,6 +1094,34 @@ impl Encoder for HevcScreenEncoder {
 
     fn set_quality_mode(&mut self, mode: rmd_protocol::QualityMode) {
         self.pending_quality_mode = mode;
+    }
+
+    fn set_chroma_and_hdr(&mut self, chroma: rmd_protocol::ChromaMode, hdr10: bool) {
+        self.pending_chroma_mode = chroma;
+        self.pending_hdr10 = hdr10;
+    }
+
+    fn is_444_active(&self) -> bool {
+        match &self.backend {
+            #[cfg(target_os = "macos")]
+            HevcEncBackend::VideoToolboxBgra(e) | HevcEncBackend::VideoToolboxP010(e) => e
+                .active_hevc_profile()
+                .is_some_and(|p| HevcProfile::from(p).chroma_subsampling() == "4:4:4"),
+            HevcEncBackend::Hardware(e) => {
+                self.chroma_mode == rmd_protocol::ChromaMode::Yuv444 && e.supports_i444()
+            }
+        }
+    }
+
+    fn is_hdr10_active(&self) -> bool {
+        self.hdr10
+            && match &self.backend {
+                #[cfg(target_os = "macos")]
+                HevcEncBackend::VideoToolboxBgra(e) | HevcEncBackend::VideoToolboxP010(e) => {
+                    e.supports_p010()
+                }
+                HevcEncBackend::Hardware(e) => e.supports_p010(),
+            }
     }
 
     fn set_target_fps(&mut self, fps: u32) {
@@ -1013,9 +1319,9 @@ fn sequence_parameter_set(annexb: &[u8]) -> Option<&[u8]> {
 
 enum H264DecBackend {
     #[cfg(target_os = "macos")]
-    VideoToolbox(VideoToolboxDecoder),
+    VideoToolbox(Box<VideoToolboxDecoder>),
     #[cfg(target_os = "windows")]
-    MediaFoundation(MediaFoundationDecoder),
+    MediaFoundation(Box<MediaFoundationDecoder>),
     Software(Box<H264Decoder>),
 }
 
@@ -1056,11 +1362,11 @@ impl HardenedH264Decoder {
     fn fresh() -> anyhow::Result<H264DecBackend> {
         #[cfg(target_os = "macos")]
         if let Ok(d) = VideoToolboxDecoder::new(VideoToolboxCodec::H264) {
-            return Ok(H264DecBackend::VideoToolbox(d));
+            return Ok(H264DecBackend::VideoToolbox(Box::new(d)));
         }
         #[cfg(target_os = "windows")]
         if let Ok(d) = MediaFoundationDecoder::new(MediaFoundationCodec::H264) {
-            return Ok(H264DecBackend::MediaFoundation(d));
+            return Ok(H264DecBackend::MediaFoundation(Box::new(d)));
         }
         Self::fresh_software()
     }
@@ -1415,5 +1721,127 @@ mod tests {
         let kf = kf.expect("hevc keyframe");
         assert!(kf.is_keyframe);
         assert!(kf.data.starts_with(&[0, 0, 0, 1]) || kf.data.starts_with(&[0, 0, 1]));
+    }
+
+    #[test]
+    fn requested_hevc_profile_and_color_space_mapping() {
+        use rmd_protocol::ChromaMode;
+        assert_eq!(
+            requested_hevc_profile(ChromaMode::Yuv420, false),
+            HevcProfile::Main
+        );
+        assert_eq!(
+            requested_hevc_profile(ChromaMode::Yuv444, false),
+            HevcProfile::Main444
+        );
+        assert_eq!(
+            requested_hevc_profile(ChromaMode::Yuv420, true),
+            HevcProfile::Main10
+        );
+        assert_eq!(
+            requested_hevc_profile(ChromaMode::Yuv444, true),
+            HevcProfile::Main44410
+        );
+
+        assert!(requested_color_space(ChromaMode::Yuv420, false).is_none());
+        let cs444 = requested_color_space(ChromaMode::Yuv444, false).expect("444 color space");
+        assert_eq!(cs444, VideoColorSpace::bt709_full());
+        let cshdr = requested_color_space(ChromaMode::Yuv420, true).expect("hdr10 color space");
+        assert!(cshdr.transfer.is_hdr());
+        assert!(cshdr.mastering_display.is_some());
+    }
+
+    #[test]
+    fn h264_encoder_falls_back_cleanly_when_444_or_hdr10_requested() {
+        let (w, h) = (128u32, 96u32);
+        let stride = w * 4;
+        let bgra = vec![128u8; (stride * h) as usize];
+        let mut enc = new_encoder(
+            VideoCodec::H264,
+            EncoderConfig {
+                width: w,
+                height: h,
+                fps: 30,
+                bitrate_bps: 2_000_000,
+                high_profile: true,
+            },
+        )
+        .expect("h264 encoder");
+        enc.set_chroma_and_hdr(rmd_protocol::ChromaMode::Yuv444, true);
+        let mut produced = None;
+        for i in 0..4u64 {
+            if let Some(pkt) = enc
+                .encode(&bgra, w, h, stride, 5_000 + i * 33_333, i == 0)
+                .expect("encode with 444/hdr10 fallback must not error")
+            {
+                produced = Some(pkt);
+                break;
+            }
+        }
+        assert!(
+            produced.is_some(),
+            "fallback encode should still emit frames"
+        );
+        assert!(!enc.is_hdr10_active());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_hevc_switches_between_444_hdr10_and_420_cleanly() {
+        let (w, h) = (256u32, 160u32);
+        let stride = w * 4;
+        let mut bgra = vec![0u8; (stride * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * stride) + x * 4) as usize;
+                bgra[i] = ((x * 5) % 256) as u8;
+                bgra[i + 1] = ((y * 7) % 256) as u8;
+                bgra[i + 2] = ((x + y) % 256) as u8;
+                bgra[i + 3] = 255;
+            }
+        }
+        let mut enc = new_encoder(
+            VideoCodec::H265,
+            EncoderConfig {
+                width: w,
+                height: h,
+                fps: 60,
+                bitrate_bps: 6_000_000,
+                high_profile: true,
+            },
+        )
+        .expect("hevc encoder");
+
+        for (step, (chroma, hdr10)) in [
+            (rmd_protocol::ChromaMode::Yuv444, false),
+            (rmd_protocol::ChromaMode::Yuv420, true),
+            (rmd_protocol::ChromaMode::Yuv444, true),
+            (rmd_protocol::ChromaMode::Yuv420, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            enc.set_chroma_and_hdr(chroma, hdr10);
+            let mut out = None;
+            for i in 0..4u64 {
+                if let Some(pkt) = enc
+                    .encode(
+                        &bgra,
+                        w,
+                        h,
+                        stride,
+                        (step as u64) * 200_000 + i * 16_666,
+                        false,
+                    )
+                    .expect("hevc mode switch encode")
+                {
+                    out = Some(pkt);
+                    break;
+                }
+            }
+            let pkt = out.expect("hevc frame after color mode switch");
+            assert!(pkt.is_keyframe, "color mode switch must force an IDR");
+            assert!(pkt.data.starts_with(&[0, 0, 0, 1]) || pkt.data.starts_with(&[0, 0, 1]));
+        }
     }
 }

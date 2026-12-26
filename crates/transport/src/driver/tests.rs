@@ -420,8 +420,15 @@ fn legacy_baseline_viewer_session(
         negotiated_video_codec: Arc::new(AtomicU8::new(VideoCodec::H264.to_u8())),
         pacer_paused: Arc::new(AtomicBool::new(false)),
         playout_delay: playout_delay_for_rtt_ms(None),
+        hdr_color_space: false,
         last_rtt_poll: None,
+        last_stats_poll: None,
         last_pacer_discard_kf: None,
+        session_start: now,
+        session_start_unix_us: 0,
+        flight_recorder: new_flight_recorder(false, 0),
+        event_log_records: VecDeque::new(),
+        stats_snapshots: VecDeque::new(),
         is_host: false,
         negotiated_once: false,
         rebuild: false,
@@ -1566,4 +1573,72 @@ fn rtp_timestamp_advances_before_packetize_without_shift_or_drift() {
         ts_last = send_at(t);
     }
     assert_eq!(ts_last.wrapping_sub(ts2), 900_000);
+}
+
+#[test]
+fn host_flight_recorder_exports_scrubbed_webrtc_internals_json() {
+    let config = TransportConfig {
+        role: TransportRole::Host,
+        ice_servers: vec![],
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        video_bitrate_bps: 4_000_000,
+        video_codec: VideoCodec::H264,
+        require_post_quantum: false,
+    };
+    let bitrate = Arc::new(AtomicU32::new(config.video_bitrate_bps));
+    let high_profile = Arc::new(AtomicBool::new(true));
+    let video_codec = Arc::new(AtomicU8::new(config.video_codec.to_u8()));
+    let pacer_paused = Arc::new(AtomicBool::new(false));
+    let now = Instant::now();
+    let (mut pc, mut state) = host_session(
+        &config,
+        &bitrate,
+        &high_profile,
+        &video_codec,
+        &pacer_paused,
+        now,
+    )
+    .unwrap();
+
+    // Create + apply local offer (verifies COLOR_SPACE_URI extmap is advertised too).
+    let offer = pc.create_offer(None).unwrap();
+    assert!(
+        offer.sdp.contains(COLOR_SPACE_URI),
+        "host offer should advertise color-space RTP header extension:\n{}",
+        offer.sdp
+    );
+    pc.set_local_description(now, offer.clone()).unwrap();
+    state
+        .flight_recorder
+        .record_api_call(0, ApiCallKind::CreateOffer);
+    state
+        .flight_recorder
+        .record_api_call(100, ApiCallKind::SetLocalDescription(offer.sdp));
+    state
+        .flight_recorder
+        .record_bwe_sample(500_000, 3_200_000, 8_000, 0, 0);
+    state.hdr_color_space = true;
+
+    let raw = state.export_diagnostics_json(&mut pc, now + Duration::from_millis(600));
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid diagnostics JSON");
+    assert_eq!(parsed["schema"], "rtci-access-host-diagnostics-v1");
+    assert_eq!(parsed["scrubbed"], true);
+    assert_eq!(parsed["flight_recorder"]["scrubbed"], true);
+    assert!(
+        parsed["flight_recorder"]["records"].as_u64().unwrap_or(0) >= 3,
+        "expected session header + API calls + BWE sample in flight recorder: {parsed}"
+    );
+    assert_eq!(parsed["negotiated"]["hdr10_color_space"], true);
+    assert!(
+        parsed["webrtc_internals"]["PeerConnections"]["1-1"].is_object(),
+        "expected Chrome webrtc-internals PeerConnections['1-1']: {parsed}"
+    );
+    assert!(
+        parsed["webrtc_internals"]["PeerConnections"]["1-1"]["updateLog"].is_array(),
+        "expected Chrome webrtc-internals updateLog array"
+    );
+    assert!(
+        parsed["webrtc_internals"]["PeerConnections"]["1-1"]["stats"].is_object(),
+        "expected Chrome webrtc-internals stats map"
+    );
 }

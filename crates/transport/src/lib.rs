@@ -183,6 +183,12 @@ pub(crate) enum DriverCmd {
     /// `Some(bps)` caps GCC and the published target at `bps` (clamped to the
     /// host's configured ceiling); `None` restores the host's configured ceiling.
     SetMaxBitrate(Option<u32>),
+    /// Enable or disable HDR10 (BT.2020 PQ + 1000-nit mastering display)
+    /// RTP `color-space` header extensions on outbound video keyframes (host).
+    SetHdrColorSpace(bool),
+    /// Export a scrubbed host-side `FlightRecorder` + `chrome://webrtc-internals`
+    /// JSON diagnostics snapshot for the active peer connection.
+    ExportDiagnostics(mpsc::Sender<String>),
     /// End the session in order (the driver's shutdown: the engine's TURN
     /// allocations are released, RFC 8656 section 8) and exit the driver loop,
     /// then ack on the sender, if any.
@@ -298,6 +304,21 @@ impl TransportSender {
     /// the host's configured default). No-op on the viewer.
     pub fn set_max_bitrate_bps(&self, max_bps: Option<u32>) {
         let _ = self.cmd_tx.send(DriverCmd::SetMaxBitrate(max_bps));
+    }
+
+    /// Enable or disable HDR10 (`BT.2020 PQ`) RTP `color-space` header
+    /// extensions on outbound video keyframes (host only).
+    pub fn set_hdr_color_space(&self, enabled: bool) {
+        let _ = self.cmd_tx.send(DriverCmd::SetHdrColorSpace(enabled));
+    }
+
+    /// Capture a scrubbed `FlightRecorder` + Chrome `chrome://webrtc-internals`
+    /// JSON diagnostics snapshot from the live transport driver, bounded by
+    /// `timeout`. Returns `None` if the driver has exited or timed out.
+    pub fn export_diagnostics(&self, timeout: Duration) -> Option<String> {
+        let (tx, rx) = mpsc::channel();
+        self.cmd_tx.send(DriverCmd::ExportDiagnostics(tx)).ok()?;
+        rx.recv_timeout(timeout).ok()
     }
 
     /// Latest GCC target bitrate (bits/sec) — feed this to the encoder.
@@ -439,6 +460,18 @@ impl Transport {
     /// the host's configured default).
     pub fn set_max_bitrate_bps(&self, max_bps: Option<u32>) {
         self.sender.set_max_bitrate_bps(max_bps);
+    }
+
+    /// Enable or disable HDR10 (`BT.2020 PQ`) RTP `color-space` header
+    /// extensions on outbound video keyframes.
+    pub fn set_hdr_color_space(&self, enabled: bool) {
+        self.sender.set_hdr_color_space(enabled);
+    }
+
+    /// Capture a scrubbed `FlightRecorder` + Chrome `chrome://webrtc-internals`
+    /// JSON diagnostics snapshot from the live transport driver.
+    pub fn export_diagnostics(&self, timeout: Duration) -> Option<String> {
+        self.sender.export_diagnostics(timeout)
     }
 
     /// Latest GCC target bitrate (bits/sec).

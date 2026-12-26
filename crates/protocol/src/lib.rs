@@ -20,11 +20,12 @@ pub mod pb {
 }
 
 pub use pb::{
-    AudioFrame, Bye, ClipboardKind, ClipboardUpdate, DisplayDescriptor, DisplayList, Envelope,
-    FileAck, FileCancel, FileChunk, FileComplete, FileOffer, GamepadState, Hello, HelloAck,
-    InputEvent, KeyEvent, MatchDisplay, MouseButton, MouseMove, MouseScroll, Ping, Pong, ProofAlg,
-    QualityMode, RequestKeyframe, Role, SelectDisplay, SetQuality, SetZoom, VideoCodec, ViewOnly,
-    ViewportHint, ViewportTile, envelope, input_event,
+    AudioFrame, Bye, ChromaMode, ClipboardKind, ClipboardUpdate, DiagnosticsChunk,
+    DisplayDescriptor, DisplayList, Envelope, FileAck, FileCancel, FileChunk, FileComplete,
+    FileOffer, GamepadState, Hello, HelloAck, InputEvent, KeyEvent, MatchDisplay, MouseButton,
+    MouseMove, MouseScroll, Ping, Pong, ProofAlg, QualityMode, RequestDiagnostics, RequestKeyframe,
+    Role, SelectDisplay, SetQuality, SetZoom, VideoCodec, ViewOnly, ViewportHint, ViewportTile,
+    envelope, input_event,
 };
 
 /// Protocol major version. **Incompatible across mismatches** — bump only on a
@@ -52,8 +53,11 @@ pub const PROTOCOL_MAJOR: u32 = 1;
 /// MINOR 11 added hardware HEVC (`VideoCodec::H265`) and viewer-matched virtual
 ///   displays (`MatchDisplay`, backward-compatible additive oneof tag);
 /// MINOR 12 added Web Gamepad API state forwarding (`GamepadState`,
-///   backward-compatible additive oneof tag).
-pub const PROTOCOL_MINOR: u32 = 12;
+///   backward-compatible additive oneof tag);
+/// MINOR 13 added 4:4:4 chroma & 10-bit HDR10 preferences on `SetQuality`
+///   (`ChromaMode`, `hdr10`) and scrubbed host diagnostics export
+///   (`RequestDiagnostics` / `DiagnosticsChunk`, backward-compatible additive tags).
+pub const PROTOCOL_MINOR: u32 = 13;
 
 /// Errors from encoding/decoding or handshake validation.
 #[derive(Debug, thiserror::Error)]
@@ -382,10 +386,47 @@ pub fn set_zoom(x: f64, y: f64, w: f64, h: f64) -> Envelope {
 /// Viewer → host: set the stream's maximum bitrate ceiling, FPS cap, and
 /// quality/latency mode live without reconnecting. `0` restores host default.
 pub fn set_quality(max_bitrate_bps: u32, max_fps: u32, mode: QualityMode) -> Envelope {
+    set_quality_with_color(max_bitrate_bps, max_fps, mode, ChromaMode::Yuv420, false)
+}
+
+/// Viewer → host: like [`set_quality`], additionally specifying chroma
+/// subsampling (`4:2:0` vs `4:4:4` crisp text) and 10-bit HDR10 preference.
+pub fn set_quality_with_color(
+    max_bitrate_bps: u32,
+    max_fps: u32,
+    mode: QualityMode,
+    chroma: ChromaMode,
+    hdr10: bool,
+) -> Envelope {
     envelope(pb::envelope::Payload::SetQuality(SetQuality {
         max_bitrate_bps,
         max_fps,
         mode: mode as i32,
+        chroma: chroma as i32,
+        hdr10,
+    }))
+}
+
+/// Viewer → host: request a scrubbed host-side `FlightRecorder` +
+/// `chrome://webrtc-internals` JSON diagnostics snapshot.
+pub fn request_diagnostics(request_id: u32) -> Envelope {
+    envelope(pb::envelope::Payload::RequestDiagnostics(
+        RequestDiagnostics { request_id },
+    ))
+}
+
+/// Host → viewer: one chunk of a UTF-8 JSON diagnostics snapshot.
+pub fn diagnostics_chunk(
+    request_id: u32,
+    chunk_index: u32,
+    total_chunks: u32,
+    data: Vec<u8>,
+) -> Envelope {
+    envelope(pb::envelope::Payload::DiagnosticsChunk(DiagnosticsChunk {
+        request_id,
+        chunk_index,
+        total_chunks,
+        data,
     }))
 }
 
@@ -743,6 +784,45 @@ mod tests {
                 assert_eq!(q.max_bitrate_bps, 1_500_000);
                 assert_eq!(q.max_fps, 20);
                 assert_eq!(QualityMode::try_from(q.mode), Ok(QualityMode::Responsive));
+                assert_eq!(ChromaMode::try_from(q.chroma), Ok(ChromaMode::Yuv420));
+                assert!(!q.hdr10);
+            }
+            other => panic!("wrong payload: {other:?}"),
+        }
+
+        let env_hdr =
+            set_quality_with_color(8_000_000, 60, QualityMode::Crisp, ChromaMode::Yuv444, true);
+        let decoded_hdr = decode(&encode(&env_hdr)).unwrap();
+        match decoded_hdr.payload.unwrap() {
+            pb::envelope::Payload::SetQuality(q) => {
+                assert_eq!(q.max_bitrate_bps, 8_000_000);
+                assert_eq!(q.max_fps, 60);
+                assert_eq!(QualityMode::try_from(q.mode), Ok(QualityMode::Crisp));
+                assert_eq!(ChromaMode::try_from(q.chroma), Ok(ChromaMode::Yuv444));
+                assert!(q.hdr10);
+            }
+            other => panic!("wrong payload: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn diagnostics_request_and_chunk_roundtrip() {
+        let req = request_diagnostics(42);
+        let decoded_req = decode(&encode(&req)).unwrap();
+        assert_eq!(decoded_req.protocol_minor, PROTOCOL_MINOR);
+        match decoded_req.payload.unwrap() {
+            pb::envelope::Payload::RequestDiagnostics(r) => assert_eq!(r.request_id, 42),
+            other => panic!("wrong payload: {other:?}"),
+        }
+
+        let chunk = diagnostics_chunk(42, 1, 3, b"{\"ok\":true}".to_vec());
+        let decoded_chunk = decode(&encode(&chunk)).unwrap();
+        match decoded_chunk.payload.unwrap() {
+            pb::envelope::Payload::DiagnosticsChunk(c) => {
+                assert_eq!(c.request_id, 42);
+                assert_eq!(c.chunk_index, 1);
+                assert_eq!(c.total_chunks, 3);
+                assert_eq!(c.data, b"{\"ok\":true}");
             }
             other => panic!("wrong payload: {other:?}"),
         }

@@ -77,7 +77,7 @@ ureq = { version = "2", features = ["json", "tls"] }
 # engine's rustls provider on ring (rtci-dtls, same version as rmd-transport's
 # rtci), which offers the pure-Rust X25519MLKEM768 hybrid first. rustls: the same
 # features tokio-tungstenite and ureq already enable.
-rtci-dtls = "1.4.0"
+rtci-dtls = "1.5.1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "0.26"
 base64 = "0.22"
